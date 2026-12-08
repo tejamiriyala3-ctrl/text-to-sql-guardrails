@@ -1,0 +1,58 @@
+# Few-shot examples shown to the model. Hand-written and verified against the live DB by tests.
+# Rules: (1) never reuse these as eval/golden questions (decision D9);
+#        (2) every example must run and return rows on the current schema;
+#        (3) examples teach conventions implicitly, so none of them filters orders.status
+#            (keeps the planted casing trap measurable; see Step 2 decision b).
+version: 1
+
+examples:
+  - id: ex-soft-delete-join
+    question: "Which 5 suppliers have the most active products?"
+    tables: [products, suppliers]
+    notes: "join + aggregate + soft-delete filter"
+    sql: |
+      SELECT s.name AS supplier, COUNT(*) AS active_products
+      FROM products p
+      JOIN suppliers s ON s.id = p.supplier_id
+      WHERE p.is_deleted = false
+      GROUP BY s.name
+      ORDER BY active_products DESC
+      LIMIT 5;
+
+  - id: ex-date-range-literal
+    question: "How many payments were made with PayPal in March 2025?"
+    tables: [payments]
+    notes: "half-open date range + categorical literal taken from listed values"
+    sql: |
+      SELECT COUNT(*) AS paypal_payments
+      FROM payments
+      WHERE method = 'paypal'
+        AND paid_at >= DATE '2025-03-01'
+        AND paid_at < DATE '2025-04-01';
+
+  - id: ex-hint-join
+    question: "What is the average number of days from order to delivery, by carrier?"
+    tables: [orders, shipments]
+    notes: "uses the curated join hint (no FK) + NULL handling"
+    sql: |
+      SELECT sh.carrier,
+             ROUND(AVG(EXTRACT(EPOCH FROM (sh.delivered_at - o.order_date)) / 86400)::numeric, 1)
+               AS avg_days_to_delivery
+      FROM shipments sh
+      JOIN orders o ON o.id = sh.order_ref
+      WHERE sh.delivered_at IS NOT NULL
+      GROUP BY sh.carrier
+      ORDER BY avg_days_to_delivery;
+
+  - id: ex-glossary-distinct
+    question: "How many VIP customers placed at least one order in 2025?"
+    tables: [customers, orders]
+    notes: "glossary term + COUNT(DISTINCT) across a one-to-many join + year range"
+    sql: |
+      SELECT COUNT(DISTINCT c.id) AS vip_customers_with_orders
+      FROM customers c
+      JOIN orders o ON o.customer_id = c.id
+      WHERE c.cust_seg_cd = 'A1'
+        AND c.is_deleted = false
+        AND o.order_date >= DATE '2025-01-01'
+        AND o.order_date < DATE '2026-01-01';

@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+schema.json
+.DS_Store
+Project_2_Text_to_SQL.docx

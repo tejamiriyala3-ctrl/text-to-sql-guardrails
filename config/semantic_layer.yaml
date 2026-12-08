@@ -1,0 +1,65 @@
+# Semantic layer: business knowledge the database itself does not record.
+# Hand-curated. Every "table.column" reference is checked against the live schema at startup.
+# Trusted input: a wrong entry here produces confidently wrong SQL that later checks cannot catch.
+version: 1
+
+conventions:
+  - "Rows with is_deleted = true are soft-deleted (closed customer accounts, discontinued products). Exclude them unless the question explicitly asks about deleted or closed records."
+  - "All money amounts are in USD."
+  - "For date ranges use half-open intervals: col >= start AND col < next_start."
+  - "When counting entities across one-to-many joins, use COUNT(DISTINCT ...) so rows are not double counted."
+
+# Descriptions for columns that have no database comment (or a poor one).
+column_descriptions:
+  shipments.order_ref: "Id of the order this shipment belongs to (orders.id)."
+  categories.parent_id: "Parent category id; NULL for top-level categories."
+  coupons.discount_value: "Percent (10 = 10%) when discount_type = 'percent', otherwise a USD amount."
+  refunds.amount: "Amount refunded to the customer, in USD."
+  reviews.rating: "Star rating from 1 (worst) to 5 (best)."
+  inventory_movements.quantity: "Signed quantity: positive adds stock (restock, return), negative removes stock (sale); adjustments can be either."
+
+# Relationships with no foreign key constraint in the database.
+join_hints:
+  - left: shipments.order_ref
+    right: orders.id
+    note: "no FK constraint in the database; curated manually"
+
+glossary:
+  - term: VIP customer
+    synonyms: [VIP, VIPs, VIP customers]
+    definition: "A customer in segment A1."
+    sql_hint: "customers.cust_seg_cd = 'A1'"
+    references: [customers.cust_seg_cd]
+
+  - term: dormant customer
+    synonyms: [dormant, dormant customers]
+    definition: "A customer in segment D4."
+    sql_hint: "customers.cust_seg_cd = 'D4'"
+    references: [customers.cust_seg_cd]
+
+  - term: active product
+    synonyms: [active products, in the catalog, in catalog]
+    definition: "A product that is not soft-deleted."
+    sql_hint: "products.is_deleted = false"
+    references: [products.is_deleted]
+
+  - term: split payment
+    synonyms: [split payments, split tender]
+    definition: "An order paid with more than one row in payments."
+    sql_hint: "orders whose id appears more than once in payments.order_id"
+    references: [payments.order_id]
+
+  # Ambiguous on purpose. NOT rendered in Step 2; Step 4 (ambiguity handling) consumes it.
+  - term: revenue
+    synonyms: [sales, income, earnings]
+    interpretations:
+      - label: gross
+        description: "Merchandise value before discounts and tax."
+        sql_hint: "SUM(orders.subtotal_amount)"
+      - label: charged
+        description: "What customers were charged: subtotal - discount + tax."
+        sql_hint: "SUM(orders.total_amount)"
+      - label: net
+        description: "Charged amount minus refunds."
+        sql_hint: "SUM(orders.total_amount) - SUM(refunds.amount)"
+    references: [orders.subtotal_amount, orders.total_amount, refunds.amount]

@@ -1,0 +1,24 @@
+# Step 1: Postgres only. Steps 13-18 add the api and ui services to this file.
+services:
+  db:
+    image: postgres:16
+    container_name: text2sql-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-text2sql}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-text2sql_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-shop}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Runs once, on first initialisation of an empty volume.
+      # To re-apply schema changes: `docker compose down -v && docker compose up -d`.
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-text2sql} -d ${POSTGRES_DB:-shop}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:
