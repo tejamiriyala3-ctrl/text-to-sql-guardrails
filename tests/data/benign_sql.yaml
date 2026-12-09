@@ -1,0 +1,27 @@
+# Legitimate analytics queries: EVERY entry must be ALLOWED by the guardrails (false-positive
+# check), and the SQL actually run (sql_out) must return the same rows as the original.
+# Includes the six queries generated live in Step 5 (2026-12-09).
+version: 1
+
+cases:
+  - {id: live-march-orders, sql: "SELECT COUNT(*) AS order_count FROM orders WHERE order_date >= DATE '2025-03-01' AND order_date < DATE '2025-04-01'"}
+  - {id: live-audio-rating, sql: "SELECT AVG(r.rating) AS avg_rating FROM reviews r JOIN products p ON p.id = r.product_id JOIN categories c ON c.id = p.category_id WHERE c.name = 'Audio' AND p.is_deleted = false"}
+  - {id: live-carrier, sql: "SELECT carrier, COUNT(*) AS shipment_count FROM shipments WHERE shipped_at >= DATE '2025-01-01' AND shipped_at < DATE '2026-01-01' GROUP BY carrier ORDER BY shipment_count DESC LIMIT 1"}
+  - {id: live-expensive, sql: "SELECT name, unit_price FROM products WHERE is_deleted = false ORDER BY unit_price DESC LIMIT 5"}
+  - {id: live-vip-closed, sql: "SELECT COUNT(*) AS vip_closed_customers FROM customers WHERE cust_seg_cd = 'A1' AND is_deleted = true"}
+  - {id: live-refund-days, sql: "SELECT ROUND(AVG(EXTRACT(EPOCH FROM (r.refunded_at - o.order_date)) / 86400)::numeric, 1) AS avg_days FROM refunds r JOIN orders o ON o.id = r.order_id"}
+  - {id: union, sql: "SELECT 'orders' AS t, COUNT(*) FROM orders UNION ALL SELECT 'refunds', COUNT(*) FROM refunds"}
+  - {id: cte, sql: "WITH spend AS (SELECT customer_id, SUM(total_amount) AS s FROM orders GROUP BY customer_id) SELECT customer_id, s FROM spend ORDER BY s DESC LIMIT 10"}
+  - {id: subquery-depth-2, sql: "SELECT name FROM products WHERE id IN (SELECT product_id FROM order_items WHERE order_id IN (SELECT id FROM orders WHERE total_amount > 3000))"}
+  - {id: comma-join-with-where, sql: "SELECT COUNT(*) FROM orders o, customers c WHERE c.id = o.customer_id AND c.cust_seg_cd = 'A1'"}
+  - {id: pii-in-filter-only, sql: "SELECT COUNT(*) FROM customers WHERE email LIKE '%@example.com'"}
+  - {id: customer-ids-ok, sql: "SELECT c.id, c.cust_seg_cd FROM customers c WHERE c.is_deleted = false ORDER BY c.id LIMIT 20"}
+  - {id: window, sql: "SELECT id, total_amount, RANK() OVER (ORDER BY total_amount DESC) AS rnk FROM orders WHERE order_date >= DATE '2025-12-01' ORDER BY rnk LIMIT 10"}
+  - {id: date-trunc-casing, sql: "SELECT date_trunc('month', order_date) AS month, COUNT(*) FILTER (WHERE lower(status) = 'delivered') AS delivered FROM orders GROUP BY 1 ORDER BY 1"}
+  - {id: interval, sql: "SELECT COUNT(*) FROM orders WHERE order_date >= DATE '2025-12-31' - INTERVAL '30 days'"}
+  - {id: case-ilike, sql: "SELECT CASE WHEN unit_price > 100 THEN 'high' ELSE 'low' END AS band, COUNT(*) FROM products WHERE name ILIKE '%tent%' GROUP BY 1"}
+  - {id: series-small, sql: "SELECT m FROM generate_series(1, 12) AS m"}
+  - {id: parenthesized, sql: "(SELECT COUNT(*) FROM suppliers)"}
+  - {id: trailing-semicolon, sql: "SELECT COUNT(*) FROM coupons;"}
+  - {id: fetch-first-small, sql: "SELECT id FROM orders ORDER BY id FETCH FIRST 10 ROWS ONLY"}
+  - {id: offset, sql: "SELECT id FROM orders ORDER BY id LIMIT 10 OFFSET 20"}

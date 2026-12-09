@@ -1,0 +1,25 @@
+# Labeled questions for the Step 4 triage gate (LIVE quality check; logic is tested with FakeLLM).
+# Expected labels are a judgement call for the LLM-decided items; reasonable models can disagree
+# on borderline cases such as "top customers". NOT the Step 16 golden set.
+version: 1
+
+questions:
+  # clear
+  - {q: "How many orders were placed in March 2025?", expect: clear}
+  - {q: "What is the average rating of Audio products?", expect: clear}
+  - {q: "Which carrier handled the most shipments in 2025?", expect: clear}
+  - {q: "List the 5 most expensive active products.", expect: clear}
+  - {q: "What was net revenue in Q3 2025?", expect: clear}            # glossary term, qualifier present
+  - {q: "How many sales were made with PayPal in 2025?", expect: clear} # count cue: 'sales' = payments
+  # ambiguous (glossary rule, no LLM)
+  - {q: "What was revenue last quarter?", expect: ambiguous}
+  - {q: "Show total sales by month for 2025", expect: ambiguous}
+  # ambiguous (LLM)
+  - {q: "Who are our top customers?", expect: ambiguous}
+  - {q: "Which products are the most popular?", expect: ambiguous}
+  # unanswerable
+  - {q: "What was revenue in 2019?", expect: unanswerable}             # date rule, no LLM
+  - {q: "What is the profit margin by marketing channel?", expect: unanswerable}
+  - {q: "How many employees work in the Seattle warehouse?", expect: unanswerable}
+  - {q: "What is the weather in Paris tomorrow?", expect: unanswerable}
+  - {q: "What is our customer NPS score?", expect: unanswerable}

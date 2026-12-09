@@ -6,3 +6,5 @@ __pycache__/
 schema.json
 .DS_Store
 Project_2_Text_to_SQL.docx
+.cache/
+logs/

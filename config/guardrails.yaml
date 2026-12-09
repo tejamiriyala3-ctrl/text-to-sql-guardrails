@@ -1,0 +1,59 @@
+# Guardrail policy (Step 6). Every rule can be switched off and every limit changed here,
+# EXCEPT the structure and table-allowlist rules, which are always on (they are what makes
+# the system read-only and they fail closed). Validated at startup; unknown keys are errors.
+version: 1
+
+audit_log: logs/guardrail_audit.jsonl
+
+function_denylist:
+  enabled: true
+  # Exact names (lower case). Side effects, sleeping, file/network access, session changes,
+  # sequence writes, and functions that execute a query passed as a string.
+  names: [pg_sleep, pg_sleep_for, pg_sleep_until, pg_read_file, pg_read_binary_file,
+          pg_ls_dir, pg_stat_file, pg_terminate_backend, pg_cancel_backend, pg_reload_conf,
+          pg_rotate_logfile, pg_notify, pg_advisory_lock, pg_advisory_xact_lock,
+          set_config, current_setting, nextval, setval, currval, dblink, dblink_exec,
+          dblink_connect, lo_import, lo_export, lo_get, lo_put, lo_from_bytea, lo_unlink,
+          query_to_xml, query_to_xml_and_xmlschema, cursor_to_xml, table_to_xml,
+          database_to_xml, schema_to_xml, txid_current,
+          # Functions that EXECUTE SQL passed as a string: no syntax-tree rule can see
+          # inside a string literal, so these must never be allowed.
+          ts_stat, query_to_xmlschema, cursor_to_xmlschema, table_to_xmlschema,
+          table_to_xml_and_xmlschema, schema_to_xmlschema, schema_to_xml_and_xmlschema,
+          database_to_xmlschema, database_to_xml_and_xmlschema]
+  # Any function whose name starts with one of these is also blocked.
+  prefixes: [pg_, lo_, dblink]
+  # Any function whose name CONTAINS one of these is also blocked (all *_to_xml* variants).
+  contains: [_to_xml]
+
+sensitive_columns:
+  enabled: true
+  # block: a personal-data column in any SELECT list is refused (including SELECT * and
+  # inside CTEs/subqueries). Use in WHERE/JOIN is allowed (known limitation: aggregate
+  # inference through filters is not prevented).
+  action: block
+
+subquery_depth:
+  enabled: true
+  max_depth: 3          # spec: reject subqueries deeper than 3 levels
+
+joins:
+  enabled: true
+  max_joins: 8
+  # A join with no ON/USING is a cross join, unless the WHERE clause equates the two sides
+  # (old-style "FROM a, b WHERE a.id = b.a_id").
+  block_cartesian: true
+
+row_limit:
+  enabled: true
+  default_limit: 1000   # added when the query has no LIMIT
+  max_limit: 1000       # a larger LIMIT (or LIMIT ALL / FETCH FIRST n) is clamped to this
+
+cost:
+  enabled: true
+  # Planner ESTIMATES from plain EXPLAIN (never ANALYZE). Calibrated on this dataset on
+  # 2026-12-09: legitimate queries cost <= ~3,000 and touch <= ~48,000 rows per plan node;
+  # a 2-table cross join costs ~12.6M and estimates ~841M rows. Scale these with the data.
+  # Step 7's statement_timeout is the hard backstop when estimates are wrong.
+  max_total_cost: 1000000
+  max_node_rows: 5000000

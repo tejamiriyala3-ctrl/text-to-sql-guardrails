@@ -108,12 +108,16 @@ def render_relationships(
     return "\n".join(lines)
 
 
-def match_glossary(question: str, terms: list[GlossaryTerm]) -> list[GlossaryTerm]:
-    """Unambiguous terms whose name or synonym appears as a whole word in the question.
-    Ambiguous terms (interpretations) are never returned: Step 4 owns them."""
+def match_glossary(
+    question: str, terms: list[GlossaryTerm], include_ambiguous: bool = False
+) -> list[GlossaryTerm]:
+    """Terms whose name or synonym appears as a whole word in the question.
+    By default ambiguous terms (interpretations) are skipped: the prompt must not pick a
+    meaning (Step 4 owns that). Table selection (Step 3) passes include_ambiguous=True,
+    because every interpretation's tables must be available to whoever resolves it."""
     hits = []
     for term in terms:
-        if term.is_ambiguous:
+        if term.is_ambiguous and not include_ambiguous:
             continue
         for phrase in [term.term, *term.synonyms]:
             if re.search(rf"\b{re.escape(phrase)}\b", question, flags=re.IGNORECASE):

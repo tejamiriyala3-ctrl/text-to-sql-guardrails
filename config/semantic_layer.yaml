@@ -56,10 +56,28 @@ glossary:
       - label: gross
         description: "Merchandise value before discounts and tax."
         sql_hint: "SUM(orders.subtotal_amount)"
+        aliases: [GMV, "gross merchandise value", "before discounts", "before discount"]
+        example_sql: |
+          SELECT SUM(subtotal_amount) AS gross_revenue
+          FROM orders
+          WHERE order_date >= DATE '2025-01-01' AND order_date < DATE '2026-01-01';
       - label: charged
         description: "What customers were charged: subtotal - discount + tax."
         sql_hint: "SUM(orders.total_amount)"
+        aliases: [billed, "total amount", "amount charged", "total charged"]
+        example_sql: |
+          SELECT SUM(total_amount) AS charged_revenue
+          FROM orders
+          WHERE order_date >= DATE '2025-01-01' AND order_date < DATE '2026-01-01';
       - label: net
         description: "Charged amount minus refunds."
         sql_hint: "SUM(orders.total_amount) - SUM(refunds.amount)"
+        aliases: ["after refunds", "minus refunds", "less refunds", "net of refunds"]
+        example_sql: |
+          SELECT
+            (SELECT SUM(total_amount) FROM orders
+              WHERE order_date >= DATE '2025-01-01' AND order_date < DATE '2026-01-01')
+            - (SELECT COALESCE(SUM(r.amount), 0) FROM refunds r JOIN orders o ON o.id = r.order_id
+              WHERE o.order_date >= DATE '2025-01-01' AND o.order_date < DATE '2026-01-01')
+            AS net_revenue;
     references: [orders.subtotal_amount, orders.total_amount, refunds.amount]

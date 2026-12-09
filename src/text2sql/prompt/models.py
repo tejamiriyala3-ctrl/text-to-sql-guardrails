@@ -25,6 +25,11 @@ class Interpretation(_Strict):
     label: str
     description: str
     sql_hint: str | None = None
+    # Step 4: words that, when present in the question, already select this interpretation
+    # ("net revenue" -> net). The label itself always counts.
+    aliases: list[str] = Field(default_factory=list)
+    # Step 4: a complete example query shown in the clarification request (EXPLAIN-checked).
+    example_sql: str | None = None
 
 
 class GlossaryTerm(_Strict):

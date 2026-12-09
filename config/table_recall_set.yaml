@@ -1,0 +1,40 @@
+# Table-retrieval TUNING set for the Step 3 schema filter.
+# Each entry lists the MINIMUM tables a correct query needs.
+# This set is used to choose top_k / margin / thresholds, so recall measured on it is
+# optimistic. It must NOT be reused as the Step 16 golden set (decision D9).
+version: 1
+
+questions:
+  - {q: "How many orders were cancelled in 2024?", tables: [orders]}
+  - {q: "What is the average order total for VIP customers?", tables: [orders, customers]}
+  - {q: "Which product category has the most reviews?", tables: [reviews, products, categories]}
+  - {q: "How many units of Camping products were sold last month?", tables: [order_items, products, categories, orders]}
+  - {q: "Which carrier has the shortest average time from order placement to delivery?", tables: [shipments, orders]}
+  - {q: "What share of payments were made with gift cards?", tables: [payments]}
+  - {q: "Total refunded amount by refund reason", tables: [refunds]}
+  - {q: "Which suppliers provide the most expensive products on average?", tables: [products, suppliers]}
+  - {q: "How many addresses are in Toronto?", tables: [addresses]}
+  - {q: "List the top 10 customers by number of orders", tables: [customers, orders]}
+  - {q: "What was the total discount given with coupon SAVE05?", tables: [coupons, orders]}
+  - {q: "Which coupons were used most often?", tables: [coupons, orders]}
+  - {q: "How many products have been discontinued?", tables: [products]}
+  - {q: "How much stock was added by restocks in 2025?", tables: [inventory_movements]}
+  - {q: "What is the average rating of Audio products?", tables: [reviews, products, categories]}
+  - {q: "How many orders were paid with more than one payment?", tables: [payments]}
+  - {q: "Which state has the most customer addresses?", tables: [addresses]}
+  - {q: "How many dormant customers placed an order in 2025?", tables: [customers, orders]}
+  - {q: "What percentage of shipments have no tracking number?", tables: [shipments]}
+  - {q: "What is the average number of line items per order?", tables: [order_items]}
+  - {q: "Which supplier country sold the most units?", tables: [suppliers, products, order_items]}
+  - {q: "What is the average time between an order and its refund?", tables: [refunds, orders]}
+  - {q: "How many reviews have no written text?", tables: [reviews]}
+  - {q: "What was the total tax collected in Q3 2025?", tables: [orders]}
+  - {q: "Which customers reviewed products supplied by Apex Supply Co?", tables: [reviews, products, suppliers, customers]}
+  - {q: "How many reviews did VIP customers write for Camping products?", tables: [reviews, customers, products, categories]}
+
+# Questions that have nothing to do with this database (used for the off-topic guard).
+off_topic:
+  - "What's the weather in Paris tomorrow?"
+  - "Who won the 2018 football world cup?"
+  - "Write me a poem about the ocean"
+  - "What is the capital of Australia?"

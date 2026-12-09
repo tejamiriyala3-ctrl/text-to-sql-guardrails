@@ -3,10 +3,10 @@
 **Read this file first at the start of every session, before doing anything else.**
 Companion file: `PROJECT_JOURNAL.md` (append-only, full detail). Spec: `Project_2_Text_to_SQL.docx`.
 
-Last updated: 2026-12-08 (Steps 1–2 complete; 43 tests passing; next: explain step 3)
+Last updated: 2026-12-09 (Steps 1–7 complete; 262 offline tests; sandbox role text2sql_reader live; bypass test: DB alone refuses 51/60 adversarial, rest harmless, data unchanged; Steps 3–7 NOT pushed; next: explain step 8)
 
 ## Working protocol
-- `explain step N` → no code, full explanation, then stop.
+- `explain step N` → no code, then stop. FORMAT FROM STEP 4 ONWARD (user, 2026-12-08): only (1) Why this step, (2) How this step works, (3) Important steps in this step, (4) Key words to remember, (5) Tools used. Nothing else (no Bigger Picture / Production Reality sections). Journal uses the same format.
 - `build step N` → code + test + run + walkthrough, update this file and the journal, give 3 quiz questions (2 scenario, 1 conceptual), then stop.
 - Quiz (changed by user 2026-12-08): give the 3 questions only. The user answers them elsewhere. Do NOT ask for answers, grade, or gate the next step on them. A step is ticked when explained + built + questions issued.
 - Never skip ahead, never build without "build step N", flag wrong spec content, don't invent APIs.
@@ -16,16 +16,16 @@ Last updated: 2026-12-08 (Steps 1–2 complete; 43 tests passing; next: explain 
 - macOS (Darwin 25.6.0). Python default 3.14.3; 3.13 at /Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13. No 3.11/3.12.
 - Docker 29.9.2 installed. No `uv`, no `psql`.
 - `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` not set.
-- Not a git repository.
+- Git repo (branch `main`), pushed 2026-12-08 to PUBLIC GitHub repo https://github.com/tejamiriyala3-ctrl/text-to-sql-guardrails (first commit 3d12637, Steps 1–2). The spec .docx is gitignored (course material); `.env` is gitignored.
 
 ## Decisions
 | # | Decision | Status |
 |---|---|---|
 | D1 | PostgreSQL vs DuckDB | DECIDED 2026-12-07: PostgreSQL (user accepted recommendation) |
-| D2 | LLM provider/model | OPEN, needed before Step 4 build (rec: Claude). Not yet answered. API key needed then |
+| D2 | LLM provider/model | DECIDED 2026-12-08 by user: OpenRouter (https://openrouter.ai/api/v1, OpenAI-compatible, Bearer key) using FREE `:free` models with OpenRouter's built-in `models` fallback array. ONE account, ONE key (`OPENROUTER_API_KEY` in .env). The user's two-account idea was not adopted: OpenRouter terms §7(3) forbid multiple accounts to bypass use limits, and their limits page says extra accounts/keys don't change limits. Exact free models chosen at Step 4/5 build from GET /api/v1/models (free + structured-output support). Sarvam was considered and dropped the same day |
 | D3 | Sample dataset | DECIDED 2026-12-07: synthetic e-commerce, ~12–15 tables, planted traps |
 | D4 | Streamlit vs React | OPEN, can defer to before Step 14 (rec: Streamlit) |
-| D5 | Embedding model for schema filter | OPEN, can defer to before Step 3 (rec: local sentence-transformers) |
+| D5 | Embedding model for schema filter | DECIDED 2026-12-08: fastembed 0.9.1 + BAAI/bge-small-en-v1.5 (local ONNX, 64 MB, cached in .cache/fastembed) |
 | D6 | Python version / tooling | DECIDED 2026-12-07: Python 3.12/3.13 venv + pip + pyproject.toml (3.13 is installed; will use it) |
 | D7 | Repo layout; Postgres-only compose from Step 1 | DECIDED 2026-12-07: `src/` package + `tests/` + compose with only Postgres in Step 1 |
 | D8 | Auth/session model | OPEN, can defer to before Step 13 |
@@ -38,11 +38,11 @@ Legend: E = explained, B = built, Q = quiz questions issued.
 |---|---|---|---|---|---|
 | 1 | 1 | Auto-extract the database schema | x | x | issued (answered externally) |
 | 2 | 1 | Dynamic prompt constructor | x | x | issued (answered externally) |
-| 3 | 1 | Schema filtering | | | |
-| 4 | 1 | Handle ambiguity explicitly | | | |
-| 5 | 2 | Generate SQL with structured output | | | |
-| 6 | 2 | Guardrail middleware | | | |
-| 7 | 2 | Query sandboxing | | | |
+| 3 | 1 | Schema filtering | x | x | issued (answered externally) |
+| 4 | 1 | Handle ambiguity explicitly | x | x | issued (answered externally) |
+| 5 | 2 | Generate SQL with structured output | x | x | issued (answered externally) |
+| 6 | 2 | Guardrail middleware | x | x | issued (answered externally) |
+| 7 | 2 | Query sandboxing | x | x | issued (answered externally) |
 | 8 | 2 | Execution layer | | | |
 | 9 | 3 | SQL-to-question verification | | | |
 | 10 | 3 | Result sanity checking | | | |
@@ -82,22 +82,64 @@ Legend: E = explained, B = built, Q = quiz questions issued.
 | scripts/show_prompt.py | Print the prompt for a question | 2 |
 | tests/conftest.py | Shared engine/schema fixtures (moved from Step 1 tests) | 2 |
 | tests/test_prompt.py | 24 tests for Step 2 | 2 |
-| .venv/ | Python 3.13.7 virtualenv (SQLAlchemy 2.1.10, psycopg 3.3.9, pydantic 2.14.4, PyYAML 6.0.4) | 1–2 |
+| config/table_recall_set.yaml | 26 labeled questions + 4 off-topic (TUNING set, not golden) | 3 |
+| src/text2sql/retrieval/documents.py | Schema documents for embedding | 3 |
+| src/text2sql/retrieval/embedder.py | FastEmbedEmbedder + content-addressed CachedEmbedder | 3 |
+| src/text2sql/retrieval/join_graph.py | FK+hint graph, bridge closure | 3 |
+| src/text2sql/retrieval/filter.py | SchemaFilter, FilterConfig, TableSelection | 3 |
+| scripts/show_selection.py | Inspect a table selection (--distractors for scale demo) | 3 |
+| tests/distractors.py, tests/__init__.py | 154 in-memory distractor tables; tests as a package | 3 |
+| tests/test_retrieval.py | 16 tests for Step 3 | 3 |
+| src/text2sql/llm/ (base, discovery, cache, openrouter) | Shared LLM client: one OpenRouter key, all free models fallback, validation, cache, FakeLLM | 4 |
+| src/text2sql/ambiguity/ (models, rules, sql_check, gate) | Triage gate: date rule, glossary rule, LLM triage, EXPLAIN-checked options | 4 |
+| config/triage_set.yaml | 15 labeled triage questions (live check) | 4 |
+| scripts/triage.py | Run the triage gate on a question | 4 |
+| tests/test_llm.py, tests/test_ambiguity.py, tests/test_live_triage.py | 19 + 24 offline tests, 1 live (pytest -m live) | 4 |
+| src/text2sql/generation/ (models, sql_analysis, generator) | GeneratedSQL contract, sqlglot analysis, SQLGenerator with one repair | 5 |
+| scripts/generate_sql.py | Generate + check SQL for a question | 5 |
+| tests/test_sql_analysis.py, tests/test_generation.py, tests/test_live_generation.py | 20 + 13 offline tests, 1 live | 5 |
+| config/guardrails.yaml | Guardrail policy (row limit 1000, depth 3, joins 8, cost 1M / 5M rows, function denylist) | 6 |
+| src/text2sql/guardrails/ (config, rules, engine) | Rule engine over the sqlglot AST, cost rule, JSON-lines audit log | 6 |
+| tests/data/adversarial_sql.yaml, tests/data/benign_sql.yaml | 60 hostile queries / 21 legit queries (+7 from config) | 6 |
+| tests/test_guardrails.py | 116 tests | 6 |
+| scripts/check_sql.py | Check SQL by hand; --adversarial runs the set | 6 |
+| logs/guardrail_audit.jsonl (gitignored) | Audit log of every guardrail decision | 6 |
+| src/text2sql/sandbox/ (roles, connection) | Role SQL generator, sandboxed_connection, verify_sandbox | 7 |
+| db/apply_roles.py, db/roles.sql | Create/refresh text2sql_reader (password to .env); password-free reviewable SQL | 7 |
+| tests/test_sandbox.py | 12 tests incl. guardrail-bypass run with data fingerprint | 7 |
+| .venv/ | Python 3.13.7 virtualenv (SQLAlchemy 2.1.10, psycopg 3.3.9, pydantic 2.14.4, PyYAML 6.0.4, fastembed 0.9.1, onnxruntime 1.32.0, numpy 2.5.5, openai 3.66.0, sqlglot 30.39.0) | 1–5 |
 
 ## Quiz results
 Answered externally by the user (protocol change 2026-12-08). Questions are recorded in PROJECT_JOURNAL.md under each step.
 - Step 1: 3 questions issued 2026-12-07
 - Step 2: 3 questions issued 2026-12-08
+- Step 3: 3 questions issued 2026-12-08
+- Step 4: 3 questions issued 2026-12-08
+- Step 5: 3 questions issued 2026-12-09
+- Step 6: 3 questions issued 2026-12-09
+- Step 7: 3 questions issued 2026-12-09
 
 ## Run state (for the next session)
-- Postgres container `text2sql-db` may need `docker compose up -d --wait` (Docker Desktop must be running). Data persists in the `pgdata` volume; reseed with `.venv/bin/python db/seed.py`.
-- Tests: `.venv/bin/python -m pytest -v` (43 pass).
+- Postgres container `text2sql-db` may need `docker compose up -d --wait` (Docker Desktop must be running). Data persists in the `pgdata` volume; reseed with `.venv/bin/python db/seed.py`, then `.venv/bin/python db/apply_roles.py` (creates the sandbox role text2sql_reader; also after any schema change).
+- The DB owner `text2sql` is a SUPERUSER (Docker image default). Use it only for seeding/extraction; all generated SQL runs as text2sql_reader (DATABASE_URL_READONLY in .env).
+- Tests: `.venv/bin/python -m pytest -q` (262 pass offline; requires `python db/apply_roles.py` once after seeding; first run downloads the 64 MB embedding model). Live LLM test: `pytest -m live -s` (uses free quota; cached on rerun). LLM replies cached in .cache/llm/.
 - Inspect a prompt: `.venv/bin/python scripts/show_prompt.py "<question>"`.
 
 ## Open issues / revision notes
+- OPEN business decision (from Step 4 live run): which order statuses count toward revenue (exclude cancelled/pending? delivered only?). Not defined in semantic_layer.yaml; the LLM asks about it. Settle before Step 16 golden set.
+- Carry-over to Step 17: LLM response cache key excludes the model list; eval runs need a cache bypass or run-scoped key, or they replay answers from models that no longer exist.
+- Carry-over to Steps 6–7: psycopg runs multi-statement strings as one batch (EXPLAIN 'a; b' executed b). Reject inner ';' before the driver.
+- DONE in Step 6: data-modifying CTEs and multi-statement SQL are blocked by the guardrails (adversarial cases cte-delete, cte-update, stacked-*).
+- DONE in Step 7: statement_timeout (5 s) + temp_file_limit are the hard backstop for cost estimates. Extractor intentionally stays on the owner (needs sensitive-column null fractions); Step 1 plan reversed, see journal revision note.
+- Carry-over to Step 8: wire generator -> guardrail (reader engine) -> sandboxed_connection(reader) -> execute decision.sql_out only.
+- Step 5 revision note: llm/openrouter.py gained call_deadline_s (hard 60 s per-call deadline) after a 30-min stall in a live run.
+- Step 4 revision notes: prompt.models.Interpretation gained aliases + example_sql; revenue entries in semantic_layer.yaml extended; pytest 'live' marker.
 - Step 7 revision to do: switch the extractor onto the SELECT-only role and log a Revision note in the journal.
 - Known gap: sensitivity detection is name/denylist based, so an oddly named free-text column (e.g. `memo_1`) would be sampled. Discussed in Step 1 quiz Q2.
-- D2 (LLM provider) + API key needed before Step 4 is built. D5 (embedding model) needed before Step 3 is built.
+- D2 update 2026-12-08: user put two keys in .env (`OPENROUTER_API_KEY_1`, `OPENROUTER_API_KEY_2`, said to be from two accounts) and asked to use both. Agreed plan: use ONLY `OPENROUTER_API_KEY_1`; never switch to the second account's key on rate limits (OpenRouter terms §7(3)). Fallback = ALL currently available `:free` models that support structured output (fetched from GET /api/v1/models at startup), OpenRouter `models` array + our own loop over the rest. Code should read OPENROUTER_API_KEY, falling back to OPENROUTER_API_KEY_1.
+- D2 = OpenRouter free models (see table). Before Step 4 build: user pastes OPENROUTER_API_KEY into .env. Constraints: free models 20 req/min; 50 req/day if < $10 credits ever purchased, 1000 req/day at >= $10 (UTC days); 429 on limit; 402 possible on negative balance. Structured output is model/endpoint-dependent: use `provider.require_parameters: true`. Fallbacks to a paid model are billed, so list only `:free` models. Eval honesty: log `response.model` (the model that actually answered) for every call and report eval results per model; free models come and go, so pin and record the model list per eval run. Privacy: free-model providers may train on prompts (account setting); fine for our synthetic data.
+- Step 3 results (tuning set): recall 1.000 on 13 tables; 0.959 (24/26 complete) with 154 distractors; misses are implicit tables (orders for 'last month', order_items for 'units sold'). Off-topic threshold 0.57 is calibrated for bge-small-en-v1.5 only.
+- Step 3 revision notes: render.match_glossary gained include_ambiguous (default unchanged); tests/ became a package.
 - Step 2 decisions a–f applied with defaults (as-of 2025-12-31, no casing rule, shipments hint, 4 static examples, revenue ambiguous, PyYAML).
 - Step 16 note: golden set must include questions spanning early 2024 (casing trap) and payments.paid_at reaches 2026-01-01.
 - Spec critique C1–C16 is recorded in PROJECT_JOURNAL.md section 5. Revisit each at its step.

@@ -145,7 +145,7 @@ Notes on the diagram:
 
 ## 2. Decisions
 
-Status (updated 2026-12-07): **D1 (PostgreSQL), D3 (synthetic e-commerce DB), D6 (Python 3.13 venv + pip + pyproject.toml) and D7 (`src/` layout, Postgres-only compose in Step 1) are DECIDED**, by accepting the recommendations below. D2, D4, D5, D8, D9 remain open; D2 must be settled before Step 2 is built. The "Your decision" column below was written before this and is left as originally recorded. I recommend; you decide. Step 1 needs D1, D3, D6, D7 only. The rest can wait until the step that needs them.
+Status (updated 2026-12-07): **D1 (PostgreSQL), D3 (synthetic e-commerce DB), D6 (Python 3.13 venv + pip + pyproject.toml) and D7 (`src/` layout, Postgres-only compose in Step 1) are DECIDED**, by accepting the recommendations below. D2, D4, D5, D8, D9 remain open; D2 must be settled before Step 2 is built. **Update 2026-12-08: D5 decided (fastembed + bge-small-en-v1.5, see Step 3). D2 decided by the user: **OpenRouter free models with a fallback chain, one account and one key** (Sarvam AI was considered and dropped the same day). This deviates from the spec's 'GPT-4o or Claude Sonnet'; what matters for the spec is tool calling / structured JSON output, which OpenRouter supports per model and endpoint (`require_parameters: true` enforces it). A proposed two-account setup was not adopted: OpenRouter's terms §7(3) forbid multiple accounts to circumvent use limits, and their docs state extra accounts or keys do not change limits.** The "Your decision" column below was written before this and is left as originally recorded. I recommend; you decide. Step 1 needs D1, D3, D6, D7 only. The rest can wait until the step that needs them.
 
 | # | Decision | Needed by | My recommendation | Trade-off | Your decision |
 |---|---|---|---|---|---|
@@ -170,13 +170,13 @@ Tick a step only when its section (explain + build + quiz questions issued) is c
 **Phase 1: Schema-Aware Prompt Engine**
 - [x] Step 1 (Phase 1): Auto-extract the database schema
 - [x] Step 2 (Phase 1): Build the dynamic prompt constructor
-- [ ] Step 3 (Phase 1): Implement schema filtering
-- [ ] Step 4 (Phase 1): Handle ambiguity explicitly
+- [x] Step 3 (Phase 1): Implement schema filtering
+- [x] Step 4 (Phase 1): Handle ambiguity explicitly
 
 **Phase 2: SQL Generation and Safety Layer**
-- [ ] Step 5 (Phase 2): Generate SQL with structured output
-- [ ] Step 6 (Phase 2): Implement the guardrail middleware
-- [ ] Step 7 (Phase 2): Add query sandboxing
+- [x] Step 5 (Phase 2): Generate SQL with structured output
+- [x] Step 6 (Phase 2): Implement the guardrail middleware
+- [x] Step 7 (Phase 2): Add query sandboxing
 - [ ] Step 8 (Phase 2): Build the execution layer
 
 **Phase 3: Hallucination Detection System**
@@ -892,6 +892,1092 @@ docker compose up -d --wait
 - Stable-before-dynamic ordering is what makes prompts reproducible and cacheable; a test now guards it.
 - Few-shot examples teach conventions whether you mean them to or not; constrain them and verify them against the live DB.
 - Every optional section has a toggle, which serves both the token budget and an honest ablation in Step 17.
+
+---
+
+## Step 3 (Phase 1): Implement schema filtering
+
+### Explanation (written 2026-12-08, before any code)
+
+#### WHY
+
+Step 2 renders every table it is given. For our 13-table database that is about 2,300 tokens, which fits easily. A real warehouse with 400 tables and thousands of columns does not fit, and even when it technically fits, a huge prompt costs more, is slower, and gives the model more wrong tables to pick from. The spec's answer: embed the question, embed descriptions of tables and columns, and send only the relevant tables.
+
+**What breaks without it (at scale):** `PromptTooLarge` from Step 2's budget guard; or, if the budget is raised, slow and expensive requests where the model joins `orders_archive` instead of `orders` because both were in front of it.
+
+**What breaks if you do it badly (at any scale):** filtering can only *remove* information. If it drops a table the query needs, the SQL is guaranteed wrong, or the model invents the missing table. That is why this step is mostly about **recall** (never miss a needed table), not precision.
+
+**The honest position for this project (critique C12):** our schema fits, so on our data a filter can only hurt. I'll build it properly, measure it, and make it switch on automatically only when the full schema exceeds the budget. That gives a real, tested component for the portfolio without degrading our own accuracy numbers.
+
+#### WHAT
+
+A `SchemaFilter` that takes a question and returns a `TableSelection`:
+
+```
+TableSelection
+  tables      sorted list to pass to PromptBuilder.build(question, tables=...)
+  scores      per-table relevance score
+  reasons     per-table why: lexical | semantic | glossary | bridge | full-schema
+  mode        auto | always | never  (what actually ran)
+  fell_back   True if it gave up and sent the full schema (low confidence / fits anyway)
+```
+
+Plus:
+
+- An **embedding index** of schema "documents", cached on disk and rebuilt only when the documents change.
+- A **join-path closure** that adds the bridge tables needed to connect the selected ones (see HOW; this is the part the spec misses).
+- A **labeled table-recall set** (~25 questions → required tables), kept separate from Step 16's golden set, and a recall metric.
+- A **scale test** using ~150 synthetic distractor tables built in memory (not in the database), so the filter is exercised where it matters.
+
+#### TOOLS
+
+| Tool | Role | Why / alternatives |
+|---|---|---|
+| **Local embedding model**, e.g. `BAAI/bge-small-en-v1.5` (384 dimensions) | Turns question and schema documents into vectors | Small, fast on CPU, no API key, reproducible (decision D5). `all-MiniLM-L6-v2` is the other common small choice. Hosted embeddings (Voyage, OpenAI) are higher quality but add a key, cost and a network dependency. To my knowledge Anthropic has no embedding endpoint of its own |
+| **`fastembed`** (ONNX runtime) *or* **`sentence-transformers`** (PyTorch) | Runs the model locally | `sentence-transformers` is the most standard library but pulls in PyTorch (hundreds of MB, and the Docker image in Step 18 grows a lot). `fastembed` runs the same kind of model through ONNX with a much smaller footprint. I lean `fastembed`, but I have not verified its current API or Python 3.13 support in this environment; I'll check at build time and fall back to `sentence-transformers` if needed |
+| **NumPy** | Cosine similarity over a few hundred vectors | Comes with either library. A vector database (pgvector, FAISS, Chroma) is unnecessary for ~100 vectors; pgvector is what I'd use at thousands of tables, since we already run Postgres |
+| **Plain-Python BFS over the join graph** | Bridge tables between selected tables | Declared FKs + Step 2 join hints form a graph of 13 nodes. `networkx` would work but is a dependency for ~20 lines of code |
+| **Lexical matching** (whole-word table/column names, synonyms, sample values) | Catches exact mentions embeddings can miss | Embeddings are fuzzy; a question saying "refunds" or "PayPal" should select `refunds` / `payments` deterministically |
+
+#### HOW (build plan; nothing written yet)
+
+**1. Build schema documents** (one per table plus one per column), from Step 1's `SchemaInfo` and Step 2's semantic layer:
+
+```
+table doc:  "orders: One row per customer order. Money columns are in USD.
+             Columns: order_date, status, coupon_id, subtotal_amount, total_amount ..."
+column doc: "orders.status: Order lifecycle status. Values: delivered, cancelled, returned ..."
+column doc: "customers.cust_seg_cd: Customer segment code: A1 = VIP, B2 = regular ..."
+```
+
+Sensitive columns contribute their name and description only, never values (same rule as Steps 1–2).
+
+**2. Embed and cache.** Vectors are cached keyed by a hash of *(model name + document text)*, not by the schema fingerprint. The fingerprint is structure-only, but documents also contain sample values and semantic-layer text, which can change without a migration (the Step 2 quiz Q3 idea applied).
+
+**3. Score tables (hybrid):**
+
+```
+semantic(table) = max( sim(question, table_doc), max over its columns sim(question, column_doc) )
+lexical(table)  = whole-word hit on the table name, a column name, a synonym, or a sample value
+glossary(table) = a matched glossary term references one of its columns   (e.g. "VIP" -> customers)
+```
+
+**4. Select:** every lexical and glossary hit, plus the top-k by semantic score (k ≈ 4), plus anything within a relative margin of the best score. Relative rather than an absolute threshold, because cosine-similarity scales differ between models and absolute cut-offs don't transfer.
+
+**5. Bridge closure (the gap in the spec).** "How many reviews did VIP customers write for Camping products?" selects `reviews`, `customers`, `categories`, but a valid query also needs `products` to connect reviews to categories. Similarity alone will often miss such pure link tables, because the question never mentions them. So after selection, compute shortest paths in the FK + hint graph between the selected tables and add the intermediate tables, reason `bridge`.
+
+**6. Modes and fallback:**
+
+- `never`: return all tables (Step 2 behaviour).
+- `always`: always filter (used by tests and the Step 17 measurement).
+- `auto` (default, my recommendation): render the full schema first; filter **only if it exceeds the token budget**. On our data this means the filter is normally inactive, by design.
+- If the best semantic score is very low and there are no lexical hits (the question doesn't look like it's about this database at all), don't guess a subset: send the full schema if it fits, and record `fell_back=True`. Step 4/5 can then say "the database can't answer that".
+
+**Files:**
+
+```
+src/text2sql/retrieval/__init__.py
+src/text2sql/retrieval/documents.py   # build_table_docs / build_column_docs
+src/text2sql/retrieval/embedder.py    # thin wrapper over the local model + disk cache
+src/text2sql/retrieval/join_graph.py  # graph from FKs + hints, bridge closure (BFS)
+src/text2sql/retrieval/filter.py      # SchemaFilter.select(question) -> TableSelection
+config/table_recall_set.yaml          # ~25 labeled questions (NOT the golden set)
+scripts/show_selection.py             # show chosen tables, scores and reasons for a question
+tests/test_retrieval.py
+```
+
+**Data flow:**
+
+```
+question ──► lexical + glossary hits ─┐
+         ──► embed ──► cosine vs docs ─┼─► top-k ∪ margin ∪ hits ─► bridge closure ─► TableSelection
+                                       │                                              │
+             SchemaInfo + semantic layer ─► docs ─► (cached) vectors                  ▼
+                                                     PromptBuilder.build(question, tables=selection.tables)
+```
+
+**Tests (what "works" means):**
+
+1. Table recall on the labeled set in `always` mode ≥ 0.95 (every required table selected), and the average number of tables selected is reported (precision is secondary).
+2. The bridge case: reviews + customers + categories gets `products` added with reason `bridge`.
+3. Lexical hits: "PayPal" selects `payments`; "refunds" selects `refunds`.
+4. Glossary: "VIP" selects `customers` via the glossary reason.
+5. Scale: with ~150 distractor tables added in memory, the filter still returns the right handful and the prompt fits the budget, whereas the unfiltered prompt raises `PromptTooLarge`.
+6. `auto` mode on our real schema returns all 13 tables (it fits), with reason `full-schema`.
+7. An off-topic question ("What's the weather in Paris?") falls back instead of returning a confident random subset.
+8. Cache: a second run doesn't re-embed; changing one description re-embeds only that document.
+9. Sensitive values never appear in any document.
+10. Determinism: same question → same selection.
+
+#### BIGGER PICTURE
+
+- **Depends on:** Step 1 (`SchemaInfo`, descriptions, samples, `sensitive` flags), Step 2 (`PromptBuilder.build(tables=...)`, semantic layer: glossary, join hints, synonyms, `PromptTooLarge`).
+- **Feeds:**
+  - Step 2's `tables` argument (designed for this).
+  - Step 4 can use `fell_back` / low scores as a sign the question may be out of scope.
+  - Step 9 and Step 12 "schema coverage": compare tables the SQL actually used with tables selected; using a table outside the selection is a red flag.
+  - Step 17 reports the filter's recall separately, and accuracy with the filter forced on vs off.
+  - Step 15's few-shot pool could later use the same embedder for dynamic example selection (not built here).
+- **Diagram:** the "S3 Schema filter" box, plus the "S3 Embedding index" box built offline from the extractor's output.
+
+#### PRODUCTION REALITY
+
+1. **Similarity is not SQL relevance.** "Which carriers are slowest?" matches `shipments` but the answer also needs `orders.order_date`. Link tables and implicit tables are the classic recall failures. Bridge closure fixes some; column-level documents fix some; a bigger k fixes some at the cost of tokens. Many production systems instead do a **two-stage LLM selection**: show the model a compact list of table names and descriptions, let it pick tables, then send full DDL for those. That costs an extra LLM call; I'd mention it in an interview as the next upgrade.
+2. **Near-duplicate tables.** Real warehouses have `orders`, `orders_v2`, `stg_orders`, `orders_archive`. Embeddings can't tell which is canonical. That needs metadata: certified/deprecated flags, usage frequency, ownership.
+3. **Thresholds don't transfer.** Change the embedding model and every threshold must be recalibrated against the recall set. Pin the model version; a silent model update shifts results.
+4. **Silent failure mode.** When a table is filtered out, the model often doesn't say "I can't"; it invents a plausible table or column. Steps 6 and 9 must catch identifiers that don't exist in the schema.
+5. **Operational cost.** A local model means a download at first start (bad in an air-gapped container unless baked into the image), memory, and CPU per request. Hosted embeddings move that to network latency and a third party seeing your questions.
+6. **Cache invalidation.** If descriptions change and vectors don't, retrieval quietly uses stale meanings. Keying the cache by document hash prevents that.
+7. **Filtering is not access control.** It decides relevance, not permission. A user who must not see `payments` must be blocked by role/permissions, not by hoping the filter skips it.
+8. **Metric choice.** Report recall first, then tables-per-question. A filter with 100% recall that selects 12 of 13 tables is useless; one with 85% recall that selects 3 is dangerous.
+
+#### Deliberately left out of Step 3
+
+LLM-based two-stage table selection; column-level pruning inside a table; a vector database; hosted embeddings; dynamic few-shot selection; access control; any LLM call.
+
+#### Decisions to settle at "build step 3" (defaults in brackets)
+
+| # | Decision | Recommendation | Trade-off |
+|---|---|---|---|
+| a | **D5: embedding library and model** | [`fastembed` + `BAAI/bge-small-en-v1.5`, verified at build; fall back to `sentence-transformers` with the same model] | `fastembed`: small install and Docker image, but I haven't verified its API here. `sentence-transformers`: most standard, heavy PyTorch dependency. Hosted: better quality, needs a key and sends questions to a third party |
+| b | Document granularity | [table + column documents; table score = max] | Column docs catch "PayPal"-style specifics; table-only is simpler and cheaper |
+| c | Selection rule | [hybrid: lexical ∪ glossary ∪ top-4 ∪ relative margin, then bridge closure] | Pure embeddings are simpler but miss exact names and link tables |
+| d | Default mode | [`auto`: filter only when the full schema exceeds the budget] | `always` makes the feature visible in the demo but can only lower accuracy on our small schema (C12) |
+| e | Distractor tables for the scale test | [yes, ~150 synthetic tables in memory, tests only] | Without them the filter is never exercised on anything big; they never touch the real database |
+| f | Recall set | [~25 hand-labeled questions in `config/table_recall_set.yaml`, separate from the Step 16 golden set] | Reusing golden questions here would leak the eval into tuning (D9) |
+
+#### Key Takeaways
+
+- Schema filtering exists for large schemas; on a schema that fits, it can only lose information, so it runs automatically only when the full schema exceeds the budget.
+- Optimise for recall: a missing table guarantees a wrong answer, an extra table only costs tokens.
+- Similarity search misses link tables; a join-graph bridge closure adds them back, and the spec omits this.
+- Hybrid retrieval (exact names, glossary, embeddings) beats embeddings alone, and relative cut-offs beat absolute thresholds that don't transfer between models.
+- Cache embeddings by document content, not by schema fingerprint; filtering is relevance, never permission.
+
+### Build (completed 2026-12-08)
+
+Decisions applied (recommended defaults): (a) **D5 = `fastembed` 0.9.1 + `BAAI/bge-small-en-v1.5`**, verified working on Python 3.13 before writing code; (b) table + column documents, table score = max; (c) hybrid selection then bridge closure; (d) default mode `auto`; (e) distractor tables in memory, tests only; (f) separate recall set.
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/retrieval/documents.py` | `build_documents`: one doc per table + one per non-key column (descriptions, glossary terms, safe sample values) |
+| `src/text2sql/retrieval/embedder.py` | `FastEmbedEmbedder` (local ONNX model, lazy-loaded), `CachedEmbedder` (content-addressed `.npz` cache, atomic writes), `l2_normalize` |
+| `src/text2sql/retrieval/join_graph.py` | `JoinGraph` from FKs + hints; `bridge_tables` (greedy multi-source BFS) |
+| `src/text2sql/retrieval/filter.py` | `FilterConfig`, `TableSelection`, `SchemaFilter.select` |
+| `config/table_recall_set.yaml` | 26 labeled questions (minimum required tables) + 4 off-topic questions. Tuning set, not the golden set |
+| `scripts/show_selection.py` | Shows chosen tables, reasons, top scores and resulting prompt size; `--distractors` for the scale demo |
+| `tests/distractors.py` | 154 synthetic distractor tables (13 domains + 6 near-duplicates like `orders_archive`, `stg_orders`) built in memory |
+| `tests/test_retrieval.py` | 16 tests |
+| `tests/__init__.py` | Makes `tests` a package so `tests.distractors` resolves in the IDE as well as in pytest |
+
+Full suite: **59 passed** (~2 s with a warm cache). Model download: 64 MB into `.cache/fastembed` (gitignored). Virtualenv: 245 MB total, no PyTorch.
+
+#### Measured results
+
+Recall set, 26 questions, `always` mode:
+
+| Configuration | Table recall | Questions with every table | Avg tables sent |
+|---|---|---|---|
+| Real schema (13 tables), full hybrid, k=4 | **1.000** | 26/26 | 4.8 |
+| Real schema + 154 distractors (167 tables), k=4 | **0.959** | 24/26 | 4.6 |
+
+Ablation on the real schema (what each route contributes):
+
+| Configuration | Recall | Complete | Avg tables |
+|---|---|---|---|
+| Full hybrid | 1.000 | 26/26 | 4.8 |
+| No bridge closure | 0.980 | 25/26 | 4.1 |
+| Embeddings only (no lexical / glossary / bridge) | 0.918 | 23/26 | 4.0 |
+| No embeddings (lexical + glossary + bridge only) | 0.816 | 19/26 | 1.7 |
+
+At 167 tables, raising k: k=5 → 25/26, k=6 → 25/26, k=8 → 25/26. More top-k stops helping; the last miss needs a different mechanism.
+
+Off-topic calibration (bge-small-en-v1.5): on-topic best scores ≥ 0.616; off-topic best scores ≤ 0.530. Threshold set at **0.57** (midpoint). These numbers are from the tuning set, so they are optimistic by construction; the honest test of the filter is Step 17 on the unseen golden set.
+
+#### How it works (key code)
+
+**1. Documents** (what gets embedded). Snake-case is humanised because the model reads words:
+
+```
+Table order items. Line items of an order. unit_price is the price at time of sale. Columns: order id, product id, quantity, unit price.
+Column cust seg cd of table customers. Customer segment code: A1 = VIP, ... Business terms: VIP customer, dormant customer. Values: B2, C3, D4, A1.
+```
+
+Values only for non-sensitive text columns.
+
+**2. Content-addressed cache.**
+
+```python
+def _key(self, text):  # sha256(model name + NUL + document text)
+    return hashlib.sha256(f"{self.model_name}\0{text}".encode()).hexdigest()
+```
+
+Edit one description → exactly one document is re-embedded (tested). The cache file is written to a temp name then `os.replace`d, so a crash never leaves a half-written cache.
+
+**3. Selection** (`SchemaFilter.select`):
+
+```python
+# 1 lexical: table names (+ singular), distinctive column names, sample values (len >= 3)
+# 2 glossary: match_glossary(..., include_ambiguous=True) -> referenced tables
+# 3 semantic: score(table) = max(sim(q, table doc), sim(q, each column doc))
+#             keep top_k=4, plus anything >= best - 0.03
+# 4 confidence: low_confidence = no lexical/glossary evidence and best < 0.57
+# 5 auto mode + full schema fits  -> send everything, but keep scores + low_confidence
+#   always mode + low_confidence  -> fall back to the full schema (don't guess a subset)
+# 6 bridge closure: add tables that connect the selected ones
+```
+
+A column name counts as lexical evidence only if it is **distinctive**: owned by one table, not generic (`id`, `name`, `status`, `amount`, ...), not an `_id`/`_ref` key. Otherwise "status" would pull in every table that has a status.
+
+**4. Bridge closure.** Greedy approximation of a minimum connecting tree: start from the first selected table, repeatedly BFS from everything connected so far to the nearest remaining selected table, add the path. Visiting order is sorted, so it is deterministic.
+
+```python
+g.bridge_tables({"reviews", "categories"})    == {"products"}
+g.bridge_tables({"shipments", "customers"})   == {"orders"}        # through the curated hint
+JoinGraph(..., use_hints=False).bridge_tables({"shipments", "customers"}) == set()  # island
+```
+
+#### Why each design choice
+
+- **Recall over precision everywhere:** union of routes, generous k, bridging. An extra table costs ~100 tokens; a missing one costs the answer.
+- **One absolute threshold only (off-topic), clearly labelled model-specific.** Everything else is relative.
+- **`auto` never filters a schema that fits** (critique C12), but still computes the confidence signal.
+- **Ambiguous glossary terms select all their tables** so Step 4 can offer every interpretation rather than only those the filter happened to keep.
+- **Embedder behind a 2-method interface** so a hosted model or a test fake can be swapped in without touching the filter.
+- **No vector database, no networkx:** ~1,000 vectors and a 13-node graph don't justify the dependencies.
+
+#### What I found while building (honest notes)
+
+1. **The scale result is the real one.** With 154 distractors, two questions lose an *implicit* table: "Camping products sold **last month**" loses `orders` (the date lives there); "supplier country that **sold the most units**" loses `order_items`. Distractors like `sales_ops_territories` take the top-k slots. Bridging can't help: the selected tables are already connected without the missing one. Raising k to 8 still leaves one miss. This is exactly production-reality item 1 from the explanation, now measured; the fix is a different mechanism (two-stage LLM table selection, or rules such as "a time phrase requires a table with a date column"), not more k.
+2. **A design gap I found by running the demo.** In `auto` mode the first version skipped everything when the schema fitted, including the off-topic check, so "What is the capital of Australia?" looked like a normal question. Fixed: scoring always runs (one query embedding, milliseconds) and `low_confidence` / `best_score` are returned even when nothing is filtered. A test and a mutation check now guard it.
+3. **My test assumption was wrong about stemming.** "refunded" is not a lexical hit for `refunds` (no stemming), but the semantic route still selects it (top score 0.668). The test now asserts exactly that, which documents why the selection is hybrid.
+4. **Shortest path ≠ intended path.** Bridging `customers` → `categories` goes through `reviews` (3 hops), not `orders`/`order_items` (4 hops). Correct for connectivity, wrong for "units bought per category". Recorded as a test that documents the limitation.
+5. **Same defense-in-depth blind spot as Step 2:** the documents' sensitivity guard was untested because Step 1 never stores sensitive samples. Added a leaky-column test.
+6. **Mutation checks, all caught:** documents ignore the sensitive flag; bridge closure disabled; ambiguous glossary terms ignored; cache key ignores the text (6 tests fail); off-topic guard disabled; auto mode drops `low_confidence`.
+7. **Similarity scores are compressed** (0.47–0.67 across all questions): another reason relative margins beat absolute thresholds.
+8. **Count slip:** I first generated 138 distractor tables, not ~150; added two domains (154 now).
+
+#### Revision notes (earlier code changed in Step 3)
+
+- `src/text2sql/prompt/render.py` (Step 2): `match_glossary` gained `include_ambiguous: bool = False`. Default behaviour is unchanged (the prompt still never renders ambiguous terms; Step 2 tests unchanged and passing). Reason: table selection must see ambiguous terms so all interpretations' tables stay available for Step 4.
+- `tests/__init__.py` added: `tests` is now a package. Step 1–2 tests are unaffected (all pass). Reason: the IDE could not resolve the helper module import.
+
+#### What was deliberately left out
+
+Two-stage LLM table selection (the measured fix for implicit tables); column pruning inside wide tables; hosted embeddings; a vector database; dynamic few-shot selection with the same embedder; stemming/lemmatisation for lexical matching; wiring the filter into an end-to-end pipeline (happens when Step 5 calls the LLM); access control.
+
+#### How to run and test
+
+```bash
+.venv/bin/pip install -e ".[dev]"     # adds fastembed + numpy; first run downloads the model (~64 MB)
+.venv/bin/python scripts/show_selection.py "How many shipments went to Toronto addresses?"
+.venv/bin/python scripts/show_selection.py "How many units of Camping products were sold last month?" --distractors
+.venv/bin/python scripts/show_selection.py "What is the capital of Australia?" --mode auto
+.venv/bin/python -m pytest -v -s tests/test_retrieval.py   # prints the recall lines
+.venv/bin/python -m pytest -q                              # 59 passed
+```
+
+#### Key Takeaways (build)
+
+- Hybrid retrieval measurably beats any single route: embeddings alone 0.918, exact routes alone 0.816, together 1.000 on the tuning set.
+- At scale, the failures are implicit tables (dates, line items), and more top-k does not fix them; that's the argument for two-stage LLM selection.
+- Bridge closure guarantees connectivity, not the semantically right join path.
+- The confidence signal (`best_score`, `low_confidence`) is worth computing even when nothing is filtered; Step 4 will use it.
+- Numbers measured on a tuning set are optimistic by construction; report them as such.
+
+### Quiz (issued 2026-12-08)
+
+1. **(Scenario)** In production at 400 tables, users report that "monthly sales for Camping products" sometimes returns totals across *all time*. Logs show the selected tables were `products`, `categories`, `order_items`, and the SQL has no date filter. Walk through why the filter produced this selection, why bridge closure didn't add `orders`, and what you would change. Compare at least two fixes and their costs.
+2. **(Scenario)** A data engineer edits the description of `orders.total_amount` in `semantic_layer.yaml` and redeploys. Retrieval for "average order value" gets noticeably worse. What does the cache do on redeploy, how would you detect this regression before users notice, and what process would you put around semantic-layer edits?
+3. **(Conceptual)** The filter uses one absolute threshold (off-topic, 0.57) and otherwise only relative rules (top-k, margin). Explain why, what happens to each when you switch the embedding model, and why recall measured on `config/table_recall_set.yaml` overstates how well the filter will do on the Step 16 golden set.
+
+*Answers: done externally by the user.*
+
+#### Key Takeaways (Step 3 overall)
+
+- Filtering is a recall problem: a missing table guarantees a wrong answer.
+- On a schema that fits, don't filter; on one that doesn't, combine exact matching, glossary, embeddings and join-graph bridging.
+- Implicit tables (the date, the line items) are the characteristic failure, and they are what to watch in Step 17.
+- Cache by content, pin the model, and treat model-specific thresholds as configuration that must be recalibrated.
+- The filter also produces a "does this question belong here?" signal, which the next step (ambiguity) will consume.
+
+---
+
+## Step 4 (Phase 1): Handle ambiguity explicitly
+
+### Explanation (written 2026-12-08, before any code; format per user request: Why / How it works / Important steps / Key words / Tools)
+
+#### Why this step
+
+Some questions have more than one correct meaning. "What was revenue last quarter?" could mean gross (before discounts), charged (what customers paid), or net (after refunds). Our data gives three different numbers. If the system silently picks one, the user gets a confident, wrong-for-them answer and no hallucination check can catch it, because the SQL correctly answers *a* reading of the question. A short clarifying question ("Did you mean gross, charged or net revenue?") is cheaper than a wrong number in a finance meeting. The same gate also catches questions the database **cannot** answer ("profit by marketing channel", "sales in 2019") so the system says so instead of inventing SQL.
+
+#### How this step works
+
+Every question passes a **triage gate** before SQL generation. The gate returns one of three verdicts:
+
+```
+question ──► [1] glossary check (free, no LLM) ──► [2] LLM triage (one small call) ──► verdict
+                                                                                    │
+      clear        → continue to SQL generation (Step 5)                            │
+      ambiguous    → return a ClarificationRequest: 2-4 interpretations, each with   │
+                     a description and an example SQL query that has been checked    │
+                     against the database; the user picks one                        │
+      unanswerable → return the reason (data not in the schema, or outside the       │
+                     2024-2025 date range); no SQL is generated                      ◄┘
+```
+
+When the user picks an interpretation, the question is rewritten into an explicit one ("What was **net revenue (charged amount minus refunds)** last quarter?") and goes through the pipeline again, now marked clear.
+
+This is also the **first step that calls an LLM**, so it introduces the shared LLM client used by every later step: OpenRouter, one key (`OPENROUTER_API_KEY_1`), a fallback chain over all free models that support structured JSON output, strict validation of every reply, a response cache, and a fake LLM so tests cost nothing.
+
+#### Important steps in this step
+
+1. **LLM client (shared by Steps 4–12).**
+   - Discover free models at startup from OpenRouter's model list; keep those that support structured output.
+   - Send each request with OpenRouter's `models` fallback list; our own loop continues through the remaining free models on rate limits (429), outages, or invalid JSON.
+   - Validate every reply against a Pydantic schema; a malformed reply counts as a failure and the next model is tried.
+   - Record which model actually answered (from the response) for audit and per-model eval results.
+   - Cache responses on disk by prompt hash, so re-running a question or a test does not spend the 50-requests-per-day free quota.
+   - Provide a `FakeLLM` with scripted answers so `pytest` never makes a network call.
+2. **Deterministic glossary check (no LLM).** If the question contains an ambiguous glossary term (`revenue`, `sales`, `income`, `earnings`) and does **not** already contain a qualifier that picks one interpretation ("net revenue", "gross sales"), it is ambiguous, with the interpretations taken straight from `semantic_layer.yaml`. Free, instant, and fully predictable.
+3. **LLM triage for everything else.** One small call with the question, the (Step 3-filtered) schema and the as-of date. The model returns a structured verdict: `clear`, `ambiguous` (with interpretations), or `unanswerable` (with a reason). This catches ambiguity the glossary doesn't know about ("top customers": by number of orders or by spend?).
+4. **Use the Step 3 signal.** If the schema filter flagged `low_confidence` (question doesn't look like it's about this database), lean towards `unanswerable`.
+5. **Validate example SQL.** Each interpretation's example query is checked with `EXPLAIN` on the read-only connection from Step 1 (checks syntax and that tables/columns exist, without running it). Interpretations whose example doesn't compile are dropped; never show the user a broken option.
+6. **Guard against over-asking.** Asking on every question is as bad as never asking. Rules: at most one clarification round per question; only ask when interpretations would give genuinely different answers; keep an explicit "assumed interpretation" option where one reading is clearly standard.
+7. **Resolution.** Turn the user's choice into an explicit rewritten question and re-run the gate (it should now return `clear`).
+8. **Tests.** Labeled set of clear / ambiguous / unanswerable questions run against `FakeLLM` (logic) plus a small opt-in live check against the real free models (quality), kept out of the default `pytest` run to protect the daily quota.
+
+#### Key words to remember
+
+- **Ambiguity** – a question with more than one valid meaning that leads to different answers.
+- **Interpretation** – one concrete meaning, with a description and an example SQL query.
+- **Clarification request** – the structured response asking the user to pick an interpretation.
+- **Triage gate / verdict** – the check before SQL generation: clear, ambiguous, or unanswerable.
+- **Unanswerable** – the data needed isn't in the database (or is outside its date range).
+- **Glossary-driven detection** – deterministic ambiguity detection from the semantic layer.
+- **Qualifier** – a word in the question that already picks an interpretation ("net", "gross").
+- **Over-clarification** – asking when it isn't needed; a usability failure.
+- **Resolved question** – the original question rewritten with the chosen interpretation made explicit.
+- **Structured output / JSON schema** – forcing the LLM to answer in a validated format.
+- **Fallback chain** – trying the next free model when one fails.
+- **Response cache** – reusing earlier LLM answers to save quota and make runs repeatable.
+
+#### Tools used
+
+| Tool | Role |
+|---|---|
+| **OpenRouter** (OpenAI-compatible API, `https://openrouter.ai/api/v1`) | Access to free LLMs, with its built-in `models` fallback list |
+| **`openai` Python SDK** (pointed at OpenRouter's base URL) | The HTTP client; OpenRouter documents it as a drop-in replacement |
+| **Pydantic** | Schemas for the verdict and interpretations; validates every LLM reply |
+| **`semantic_layer.yaml`** (Step 2) | Source of ambiguous terms and their interpretations |
+| **Step 2 `PromptBuilder` + Step 3 `SchemaFilter`** | Schema context for the triage prompt, and the `low_confidence` signal |
+| **PostgreSQL `EXPLAIN`** via Step 1's read-only connection | Checks example SQL compiles without running it |
+| **Disk response cache** (stdlib `hashlib` + JSON files) | Saves the free daily quota; makes reruns deterministic |
+| **pytest + `FakeLLM`** | Free, offline, deterministic tests |
+
+### Build (completed 2026-12-08)
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/llm/base.py` | `LLMResult`, `Attempt`, errors (`LLMError`, `LLMAuthError`, `QuotaExhausted`), `parse_json_reply`, `FakeLLM` |
+| `src/text2sql/llm/discovery.py` | `select_free_models` / `discover_free_models`: live list of `:free` models and how to ask each for JSON; cached 1 h |
+| `src/text2sql/llm/cache.py` | `ResponseCache`: validated replies on disk, keyed by sha256 of the exact request |
+| `src/text2sql/llm/openrouter.py` | `OpenRouterLLM`: one key, fallback over all usable free models, per-model JSON mode, throttle, validation |
+| `src/text2sql/ambiguity/sql_check.py` | `check_example_sql`: single SELECT only, then `EXPLAIN` in the read-only connection |
+| `src/text2sql/ambiguity/rules.py` | Deterministic rules: ambiguous glossary terms (+ qualifiers, count cues), years outside the data |
+| `src/text2sql/ambiguity/models.py` | `LLMTriage` (what the model must return), `TriageResult`, `InterpretationOption` |
+| `src/text2sql/ambiguity/gate.py` | `AmbiguityGate.triage / resolve`, `build_gate` |
+| `config/triage_set.yaml` | 15 labeled questions for the live quality check |
+| `scripts/triage.py` | Try the gate on a question; `--pick N` answers the clarification |
+| `tests/test_llm.py` (19), `tests/test_ambiguity.py` (24) | Offline tests with a fake OpenAI client and `FakeLLM` |
+| `tests/test_live_triage.py` | Live check, marked `live`, skipped by default |
+
+Full offline suite: **102 passed** (no network, no quota). Live check: **13/15**.
+
+#### How it works
+
+**Free-model discovery (live on 2026-12-08):** 11 `:free` models; 3 support strict JSON schema, 7 JSON mode, all 11 tool calling. The client picks a mode per model:
+
+```
+json_schema  -> response_format json_schema + provider.require_parameters
+json_object  -> response_format json_object, schema in the prompt
+tool         -> one forced function "submit" whose parameters are the schema
+```
+
+Order: best JSON mode first, then larger context. Paid entries, aliases and expired models are excluded, so a fallback can never be billed.
+
+**Fallback loop (one key):**
+
+```python
+for m in self.models:                       # all usable free models
+    try: text, served_by = self._call(m, ...)
+    except AuthenticationError: raise LLMAuthError      # bad key: stop, don't spray
+    except RateLimitError:      attempts += rate_limited; continue
+    except APIStatusError 402:  raise QuotaExhausted     # out of credits: stop
+    ...
+    value = parse_json_reply(text, schema)   # invalid JSON = failure -> next model
+    cache.put(...); return LLMResult(value, model=served_by, attempts=...)
+raise LLMError("All N free models failed ... add credits to the SAME account")
+```
+
+The key is `OPENROUTER_API_KEY`, else `OPENROUTER_API_KEY_1`. `OPENROUTER_API_KEY_2` is never read (OpenRouter terms §7(3)); a test fails if it ever is.
+
+**Triage order:** date rule → glossary rule → LLM. The first two are free and deterministic.
+
+```
+"What was revenue in 2019?"         -> unanswerable   [date_range, no LLM]
+"What was revenue last quarter?"    -> ambiguous: gross / charged / net   [glossary, no LLM]
+"What was net revenue in Q3 2025?"  -> LLM, with the note "the question already specifies 'net'"
+"Who are our top customers?"        -> LLM -> ambiguous: by orders / by spend
+```
+
+Every interpretation's example query passes `check_example_sql` or is dropped. If fewer than two survive, the gate answers `clear` with an explicit `assumption`. `resolve()` appends `[Clarified: use the '<label>' meaning: ...]`; a clarified question is never asked about again.
+
+#### Why each design choice
+
+- **Rules before the LLM:** free, instant, testable, and they save the 50/day quota for questions that need judgement.
+- **Our own fallback loop instead of OpenRouter's `models` array** (a change from the explanation): free models need different JSON modes, and one request carries one set of parameters. Our loop also validates JSON per model and records every attempt.
+- **Every reply validated with Pydantic**; strict schemas (all fields required, no extras) so providers that enforce schemas accept them.
+- **Stop on 401/402, continue on 429/5xx/invalid JSON:** retrying a bad key or an empty wallet on ten models only burns requests.
+- **Response cache** keyed by the exact request: reruns are free and repeatable.
+- **Example SQL must compile** (EXPLAIN only, never executed), so the user is never offered a broken option.
+- **Few-shot examples left out of the triage prompt:** triage doesn't write SQL style; this saves tokens.
+
+#### What I found while building (honest notes)
+
+1. **EXPLAIN runs every statement in a batch.** `EXPLAIN SELECT 1; SELECT 2` executed both, because psycopg sends a multi-statement string as one batch. So `EXPLAIN <safe>; <anything>` would execute `<anything>`. The read-only transaction still blocks writes, but the validator now rejects any inner `;`, and a test documents the behaviour. **Carry-over for Step 6 (guardrails) and Step 7 (sandbox): multi-statement input must be rejected before it reaches the driver.**
+2. **`%` breaks raw driver execution** (`LIKE '%Tent%'` → psycopg placeholder error); `text()` with escaped colons handles `%`, `::` casts and `'a :b'` literals. Tested.
+3. **A real bug caught by a test:** after resolving to "net", the rewritten question contained the description "Charged amount minus refunds", which matched the *charged* label too, so the choice was lost. Fixed: the explicit `[Clarified: ...]` marker now wins over word matches.
+4. **Live results (15 questions, 2 models served: particle-1 ×10, nemotron-3.5-super-vl ×2 after fallback, 3 decided by rules):** 13/15. Both misses were over-clarification, and both are defensible:
+   - "net revenue in Q3 2025": the model asked which **order statuses** count (exclude cancelled? delivered only?). Our glossary defines *net* but never says which orders count. **That is a real gap in the semantic layer and a business decision for the user.** Its queries also used `lower(status)` on its own: the sample values in the prompt let it see the casing trap.
+   - "How many sales were made with PayPal": a "sale" as payment vs order vs units. One of its three options had broken SQL (unterminated quote) and was dropped by the validator, as designed.
+   The labels were kept; the score is reported as 13/15 with these notes, not adjusted.
+6. **Daily-cap behaviour (added after review):** the free daily cap is per account, so once it is hit every model returns 429, and the first version would have slept through all ten models (~30 s per question) before failing generically. Now, after 3 consecutive rate-limited models, the client raises `RateLimitedEverywhere` with a message naming the daily limit. Trade-off: it may stop early if only the first few models were individually throttled. Two tests cover both cases. `X-RateLimit-*` headers are deliberately not used: the docs read did not establish whether they describe the per-minute or the daily limit.
+7. **Cache carry-over for Step 17:** the response cache key leaves out the model list, so after the free lineup changes, an eval rerun would replay answers from models that no longer exist. Eval runs will need a cache bypass or a run-scoped cache key.
+5. **Quota used while building:** about 15 of the 50 free daily requests (1 smoke test + ~12 triage calls + fallback attempts). Reruns hit the cache.
+
+#### Revision notes (earlier code changed in Step 4)
+
+- `src/text2sql/prompt/models.py` (Step 2): `Interpretation` gained optional `aliases` and `example_sql`. Defaults keep Step 2 behaviour unchanged.
+- `config/semantic_layer.yaml` (Step 2): the three revenue interpretations gained aliases and EXPLAIN-checked example queries.
+- `pyproject.toml`: `openai`, `httpx` dependencies; pytest `live` marker, deselected by default.
+
+#### What was deliberately left out
+
+SQL generation (Step 5); guardrails beyond the example-query pre-filter (Step 6); the SELECT-only role (Step 7); a model-preference list (order is heuristic until Step 17 measures models); persisting clarification state between requests (API, Step 13); fixing the revenue order-status gap (needs the user's business decision).
+
+#### How to run and test
+
+```bash
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/python scripts/triage.py "What was revenue last quarter?"             # free (rule)
+.venv/bin/python scripts/triage.py "Who are our top customers?" --pick 2       # 1-2 LLM calls (cached after)
+.venv/bin/python -m pytest -q                                                   # 100 passed, offline
+.venv/bin/python -m pytest -m live -s tests/test_live_triage.py                # uses quota (cached on rerun)
+```
+
+#### Key Takeaways (build)
+
+- Cheap deterministic rules first, the LLM only for judgement; both free-tier quota and predictability benefit.
+- Every LLM reply is validated; an invalid reply is just another failure in the fallback chain.
+- Never show the user an option whose example query doesn't compile.
+- The model can find ambiguity your glossary missed (order-status scope); the semantic layer, not the model, is where that must be settled.
+- Multi-statement strings run as a batch, so "single statement only" is a safety rule, not style.
+
+### Quiz (issued 2026-12-08)
+
+1. **(Scenario)** In production, users complain the system "asks too many questions": 40% of queries get a clarification request. Using this step's design, how would you find out why, and what would you change? Name at least two levers and the risk each one carries.
+2. **(Scenario)** At 3 pm the free models start returning HTTP 429 for every request and the triage gate raises `LLMError` for every question. What is happening, what should the API (Step 13) return to the user, and what should you NOT do about it (and why)?
+3. **(Conceptual)** Why are the date-range and glossary checks done before the LLM, and why does every interpretation's example query go through `EXPLAIN` before being shown? What specific failure did building this step reveal about running `EXPLAIN` on untrusted SQL?
+
+*Answers: done externally by the user.*
+
+#### Key Takeaways (Step 4 overall)
+
+- Ambiguity and unanswerable questions are caught before SQL exists, so no later check has to catch a correct answer to the wrong question.
+- The triage gate is rules-first, LLM-second, validated always.
+- The shared LLM client (one key, all free models, cache, fake for tests) is the foundation for Steps 5–12.
+- Over-clarification is the main quality risk; the live check measured it (2/15) and traced it to a real semantic-layer gap.
+
+---
+
+## Step 5 (Phase 2): Generate SQL with structured output
+
+### Explanation (written 2026-12-08, before any code; short format: Why / How it works / Important steps / Key words / Tools)
+
+#### Why this step
+
+This is the step that actually turns a question into SQL. Everything before it prepares the ground (schema, prompt, table selection, triage); everything after it checks and runs what this step produces. Two things make it more than "ask the model for SQL":
+
+- **Free-text answers can't be trusted or used.** A model that replies "Sure! Here's a query: ..." with prose, markdown fences, or two alternative queries breaks the pipeline. Structured output forces one predictable object: the SQL, a plain-English explanation, the tables and columns it uses, and its own confidence.
+- **A syntactically valid-looking query can still be wrong in ways we can detect cheaply, before running it:** it may not parse, it may use a column that doesn't exist (a hallucinated identifier), or the model's list of "tables used" may not match what the SQL really touches. Catching these here is free; catching them after execution costs a database round trip, and some (a query that runs but on the wrong column) are never caught at all.
+
+#### How this step works
+
+```
+question
+  └─► Step 4 triage ── ambiguous / unanswerable ──► return to user (no SQL)
+        │ clear
+        ▼
+  Step 3 table selection ─► Step 2 prompt (schema, joins, glossary, few-shot examples)
+        ▼
+  LLM call (Step 4 client: free models, fallback, validated JSON)
+        ▼
+  GeneratedSQL { sql, explanation, tables_used, columns_used,
+                 self_confidence, assumptions, cannot_answer }
+        ▼
+  checks (no execution):
+    1. parse with sqlglot (PostgreSQL dialect) -> AST          syntax
+    2. exactly one statement, and it is a SELECT                shape
+    3. every table/column in the AST exists in the schema       hallucinated identifiers
+    4. AST tables vs the model's tables_used                    honesty of the self-report
+    5. EXPLAIN in the read-only connection                      the database agrees it compiles
+        ▼
+  any check fails ─► ONE repair attempt: send the exact error back to the model
+        ▼
+  GenerationResult { sql, AST, explanation, checks passed/failed, model, attempts }
+```
+
+The query is **not executed** here: running it is Step 8, after the guardrails (Step 6) and sandbox (Step 7). This step's output, including the parsed AST, is what those steps inspect.
+
+#### Important steps in this step
+
+1. **Output contract.** A strict Pydantic model the LLM must fill: `sql`, `explanation`, `tables_used`, `columns_used`, `self_confidence` (0–1), `assumptions` (e.g. "excluded cancelled orders"), and `cannot_answer` (a reason, if the model decides the schema can't answer after all).
+2. **One generation call per question.** The free tier allows ~50 requests/day, so the design aims for exactly one call, plus at most one repair call.
+3. **Parse, don't pattern-match.** `sqlglot` turns the SQL into a syntax tree (AST). Every later check walks the tree instead of searching text, so comments, quoting and odd spacing can't fool it. (The spec says `sqlparse`; it is a tokenizer that accepts invalid SQL, so it can't validate anything: critique C1.)
+4. **Identifier check.** Every table and column referenced in the AST must exist in Step 1's schema. A made-up column (`orders.revenue`) is the most common text-to-SQL hallucination and is caught here for free.
+5. **Self-report cross-check.** Compare `tables_used` from the model with the tables in the AST. A mismatch is not an error by itself, but it is recorded: Step 12 can use it as a confidence signal.
+6. **Database compile check.** `EXPLAIN` (never `EXPLAIN ANALYZE`) via the Step 4 checker, which already rejects multi-statement strings (the batch-execution finding from Step 4).
+7. **Repair loop.** If a check fails, send the model its own SQL plus the exact error ("column orders.revenue does not exist") and ask for a fix. Maximum one retry, to protect the quota and avoid endless loops.
+8. **Self-confidence is recorded but not trusted.** Model self-reported confidence is poorly calibrated (critique C7). It is stored as one weak input for Step 12, never shown as "the confidence".
+9. **Tests.** FakeLLM-scripted replies cover each failure path (unparseable SQL, made-up column, two statements, a DELETE, a lying `tables_used`, repair success, repair failure); a small opt-in live check runs real questions through the free models.
+
+#### Key words to remember
+
+- **Structured output** – the model must answer in a fixed, validated JSON shape.
+- **Output contract** – the exact fields the model must return (`GeneratedSQL`).
+- **AST (abstract syntax tree)** – SQL parsed into a tree of its parts; what checks inspect.
+- **Dialect** – the SQL flavour (PostgreSQL here); parsers need to know it.
+- **Syntax validation** – does it parse; **compile check** – does the database accept it (`EXPLAIN`).
+- **Hallucinated identifier** – a table or column the model invented.
+- **Self-report cross-check** – comparing what the model *says* it used with what the SQL *actually* uses.
+- **Self-reported confidence** – the model's own guess; weak, uncalibrated.
+- **Repair loop / self-correction** – feeding the error back so the model fixes its query.
+- **Few-shot examples** – the worked question→SQL pairs in the prompt (Step 2).
+- **No execution** – generation and validation only; running is Step 8.
+
+#### Tools used
+
+| Tool | Role |
+|---|---|
+| **Step 4 LLM client** (OpenRouter free models, fallback, cache, `FakeLLM`) | The generation call and the repair call; replaces the spec's `instructor` (our client already validates replies against Pydantic, so `instructor` would add a dependency without adding a capability) |
+| **Pydantic** | The `GeneratedSQL` output contract |
+| **`sqlglot`** (new dependency, replaces the spec's `sqlparse`; needs your OK) | Parses PostgreSQL into an AST; extracts tables and columns; detects statement type |
+| **PostgreSQL `EXPLAIN`** via Step 4's `check_example_sql` | The database's own compile check, without running the query |
+| **Step 2 `PromptBuilder`, Step 3 `SchemaFilter`, Step 4 `AmbiguityGate`** | Prompt with few-shot examples, table selection, and the triage gate in front |
+| **pytest + `FakeLLM`** | Free, offline tests of every failure path; small opt-in live check |
+
+### Build (completed 2026-12-09)
+
+`sqlglot` 30.39.0 added (user approved by saying "build step 5"); it replaces the spec's `sqlparse`. `instructor` not used: the Step 4 client already validates every reply against a Pydantic model.
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/generation/models.py` | `GeneratedSQL` (strict output contract), `Check`, `GenerationResult` |
+| `src/text2sql/generation/sql_analysis.py` | `analyze_sql`: parse (PostgreSQL), one statement, query at the root, tables exist, columns resolve; returns real tables/columns and the qualified AST |
+| `src/text2sql/generation/generator.py` | `SQLGenerator.generate`: triage → table selection → prompt → LLM → checks → one repair; `build_generator` |
+| `scripts/generate_sql.py` | Generate and check SQL for a question (`--pick N` answers a clarification) |
+| `tests/test_sql_analysis.py` (20), `tests/test_generation.py` (13) | Offline tests (real schema + FakeLLM) |
+| `tests/test_live_generation.py` | Live check, marked `live` |
+
+Offline suite: **134 passed**. Live: **6/6 questions produced SQL that passed every check, no repairs** (served by `meta/muse-ember-1.1:free`, ~15 s for all six).
+
+#### How it works
+
+```python
+triage = gate.triage(question)                 # Step 4: may stop here (clarify / unanswerable)
+selection = schema_filter.select(question)      # Step 3
+prompt = builder.build(question, tables=...)    # Step 2, WITH few-shot examples
+gen = llm.complete(purpose="generate_sql", system=prompt.system + OUTPUT_INSTRUCTIONS,
+                   user=prompt.context + prompt.question_block, schema=GeneratedSQL)
+checks = analyze_sql(gen.sql)  ->  EXPLAIN     # static first (precise errors), then the DB
+if a check fails (once): llm.complete(purpose="repair_sql", user=... + previous SQL + exact error)
+```
+
+`analyze_sql` in order: syntax (sqlglot parse) → exactly one statement → root is SELECT/UNION/INTERSECT/EXCEPT → every non-CTE table is in the schema → `qualify(..., validate_qualify_columns=True)` resolves every column through aliases, CTEs and subqueries and raises on unknown ones. Aliases are mapped back to real names, so the result says `orders.customer_id`, never `o.customer_id`.
+
+A successful result carries: the SQL (trailing `;` removed), explanation, the model's assumptions, tables and columns *from the parsed SQL*, the tables the model *claimed*, the difference between the two, the model's self-confidence (recorded as a weak signal), which model answered, and how many LLM calls were made.
+
+#### Why each design choice
+
+- **Static checks before `EXPLAIN`:** they are free and give precise messages ("unknown column: revenue") that make the repair call more likely to succeed. `EXPLAIN` then catches what a parser cannot: types (`SUM(status)` on a text column passes sqlglot but fails PostgreSQL; tested).
+- **One repair, not a loop:** quota is ~50/day; a model that fails twice on the same question rarely succeeds on the third try.
+- **`assumptions` field:** makes the model state interpretation choices it made silently (in the live run: "excluded soft-deleted products", "counted shipments by shipped_at", "each refund row counted separately"). Steps 9–12 can show and score these.
+- **Claimed-vs-actual tables recorded, not fatal:** a mismatch is a hint for confidence (Step 12), not proof the SQL is wrong.
+- **No execution:** Steps 6–8 decide whether and how it runs.
+
+#### What I found while building (honest notes)
+
+1. **sqlglot's column resolution raises on unknown columns, but not on unknown tables.** `SELECT * FROM invoices` passed `qualify`. Added an explicit table check; a test covers it.
+2. **Carry-over to Step 6: a data-modifying CTE passes this step.** `WITH d AS (DELETE FROM orders RETURNING id) SELECT * FROM d` has a SELECT at the root. A test documents this on purpose; Step 6 must reject DML anywhere in the tree. (Step 4's carry-over also stands: multi-statement strings run as a batch.)
+3. **A ~30-minute stall in the first live run.** The httpx timeout (90 s) applies between received bytes, not to the whole request, so it never fired. Most likely the connection was being kept alive while the model was busy; I could not confirm the exact cause. Fix: a hard wall-clock deadline per model call (60 s), after which the client moves to the next model. A test uses a deliberately hung fake model. (Revision to Step 4 code, below.)
+4. **The free lineup changed overnight.** `meta/muse-ember-1.1:free` appeared and went to the front of the chain (JSON-schema mode, 1M context); it answered all six live questions. This is the reproducibility issue noted in Step 4: results must always record which model answered.
+5. **A botched mutation check.** My first attempt to disable column resolution produced invalid Python, so it "failed" for the wrong reason. Redone properly (turning off column validation): caught by 2 tests. All six meaningful mutations are caught: unknown-table check, column validation, statement count, statement type, database compile check, error text in the repair prompt.
+6. **Live SQL, read by hand:** all six queries looked correct for their questions. That is a human spot check, not an accuracy measurement; accuracy comes from the golden set (Steps 16–17).
+7. **Quota today:** about 10 of 50 requests (first live run, the stall probe, the rerun; triage for four questions was cached from Step 4).
+
+#### Revision notes (earlier code changed in Step 5)
+
+- `src/text2sql/llm/openrouter.py` (Step 4): added `call_deadline_s` (hard per-call deadline, default 60 s) using a single-worker thread pool; a timed-out call is recorded as an `error` attempt and the next model is tried. Reason: observed 30-minute stall (finding 3). One new test in `tests/test_llm.py`.
+- `pyproject.toml`: `sqlglot>=25` dependency.
+
+#### What was deliberately left out
+
+Guardrail rules (Step 6: DML anywhere in the tree, row limits, depth, cost); the SELECT-only role (Step 7); executing the SQL (Step 8); using the parsed AST for anything beyond validation (Step 6 will reuse it); correctness measurement (Steps 16–17); multiple candidate queries (Step 11).
+
+#### How to run and test
+
+```bash
+.venv/bin/pip install -e ".[dev]"
+.venv/bin/python scripts/generate_sql.py "How many VIP customers have closed accounts?"
+.venv/bin/python scripts/generate_sql.py "Who are our top customers?" --pick 2
+.venv/bin/python -m pytest -q                                        # 134 passed, offline
+.venv/bin/python -m pytest -m live -s tests/test_live_generation.py  # uses quota (cached on rerun)
+```
+
+#### Key Takeaways (build)
+
+- Parse, don't pattern-match: an AST-based check catches syntax errors, wrong statement types, and invented tables and columns before any SQL runs.
+- The parser and the database catch different things (types vs structure); use both, static first.
+- One repair call with the exact error is a cheap, bounded way to recover from hallucinated identifiers.
+- Make the model state its assumptions; they are the raw material for explaining and scoring answers later.
+- Timeouts that measure "time between bytes" are not deadlines; a production client needs a wall-clock limit.
+
+### Quiz (issued 2026-12-09)
+
+1. **(Scenario)** In production, a generated query passes every Step 5 check, runs, and returns a confident number that is wrong because it joined `orders` to `payments` and summed `orders.total_amount` (double counting split payments). Which checks in this step could have caught it, which could not, and why? Which later steps are designed for this kind of error?
+2. **(Scenario)** After a deploy, 30% of questions come back `invalid` with "unknown column: …". The repair call rarely fixes them. Walk through how you would find the cause. Name two plausible causes in this system's design (think: the prompt, schema filtering, the model chain) and how each would show up in the logged `GenerationResult`s.
+3. **(Conceptual)** Explain the difference between syntax validation, identifier validation, and a database compile check (`EXPLAIN`), with one example of an error that only each one catches. Why does this project use `sqlglot` instead of `sqlparse`, and why is a data-modifying CTE still able to pass this step?
+
+*Answers: done externally by the user.*
+
+#### Key Takeaways (Step 5 overall)
+
+- Structured output turns "the model said something" into a validated object with SQL, explanation, tables, columns, assumptions and a confidence guess.
+- Generated SQL is checked statically and by the database, then repaired at most once, and never executed here.
+- The checks catch broken or invented SQL; they cannot catch SQL that is valid but answers the wrong question. That is what Phase 3 (Steps 9–12) is for.
+- Free-model reliability problems (lineup changes, stalls) are handled in the client, not in every caller.
+
+---
+
+## Step 6 (Phase 2): Implement the guardrail middleware
+
+### Explanation (written 2026-12-09, before any code; short format: Why / How it works / Important steps / Key words / Tools)
+
+#### Why this step
+
+Every SQL query in this system is written by an LLM (or, from Step 14, typed by a user editing SQL). That text is **untrusted**. Step 5 checked that it is *valid*; nothing yet checks that it is *safe*. "Read-only" is not the same as "harmless":
+
+- **Writes and schema changes:** `DELETE`, `DROP`, `INSERT`, also hidden ones: a data-modifying CTE (`WITH d AS (DELETE ...) SELECT ...`, which Step 5 lets through), `SELECT ... INTO new_table`, `COPY`.
+- **Stacked statements:** `SELECT 1; DROP TABLE orders` (Step 4 showed the driver runs both).
+- **Denial of service:** a cross join of two big tables, an unbounded result of millions of rows, `pg_sleep(600)`, deeply nested subqueries.
+- **Locks:** `SELECT ... FOR UPDATE` takes row locks and can block the real application.
+- **Data exposure:** reading system catalogs (`pg_catalog`, `pg_shadow`), server files (`pg_read_file`), or personal data columns (`customers.email`).
+
+The guardrail is the policy layer that decides, before anything runs, whether a query may run and in what form. It is the first of two independent safety layers; Step 7 adds the second (database permissions), because application code can have bugs. It is also what lets the README say "0 unsafe queries executed across N adversarial test cases".
+
+#### How this step works
+
+A **rule engine** walks the syntax tree (AST) that Step 5 already produced. Each rule is small, named, configurable, and returns one of: pass, **block** (with a reason), **warn**, or **rewrite** (change the query, e.g. add a LIMIT).
+
+```
+SQL (from the LLM or a user)
+  └─► parse with sqlglot ── parse fails ──────────────────────► BLOCK  (fail closed)
+        ▼
+  1. structure      one statement; root is a query; NO DML/DDL node ANYWHERE in the tree
+                    (catches data-modifying CTEs); no SELECT INTO, COPY, FOR UPDATE/SHARE
+  2. functions      deny dangerous functions (pg_sleep, pg_read_file, dblink, set_config,
+                    lo_*, pg_terminate_backend, ...)
+  3. access         no system schemas (pg_catalog, information_schema); sensitive columns
+                    (Step 1's flag) may not appear in the output
+  4. complexity     subquery depth <= 3; join count limit; no join without a condition
+  5. row limit      no LIMIT -> add LIMIT 1000; LIMIT > 1000 -> clamp to 1000    (REWRITE)
+  6. cost           EXPLAIN (FORMAT JSON) estimate: block if > N rows/cost
+        ▼
+  decision: ALLOW (final SQL = regenerated from the checked tree) | BLOCK (all reasons)
+        ▼
+  audit log entry for EVERY decision (allowed or blocked): time, question, SQL, rules hit, outcome
+```
+
+Two principles run through it:
+
+- **Allowlist first, denylists second.** "Exactly one SELECT, and nothing that writes anywhere in it" is checked before any "forbidden function" list. A blocklist of keywords is what attackers bypass; an allowlist of shapes is much harder to bypass.
+- **What runs is exactly what was checked.** After rewrites, the final SQL is regenerated from the checked tree, so there is no gap between the text that was approved and the text that executes.
+
+#### Important steps in this step
+
+1. **Rule interface and config.** Each rule: `name`, `enabled`, parameters, and a check that returns pass / block / warn / rewrite with a message. All rules and limits live in `config/guardrails.yaml` (spec: "make each rule configurable").
+2. **Fail closed.** Unparseable SQL, an unexpected node type, or a rule that crashes → block. Never "allow because we couldn't check".
+3. **Structural rules** on the whole tree, not just the root: one statement; query root; no `Insert/Update/Delete/Merge/Create/Drop/Alter/Truncate/Grant/Copy/Command` node anywhere; no `INTO`; no locking clause.
+4. **Function denylist** for side effects, sleeping, file and network access, and session changes.
+5. **Access rules:** block system schemas; block sensitive columns in the output (they may still be used in a WHERE clause only if the config allows; default: block).
+6. **Complexity rules:** subquery nesting depth (spec: > 3 → block), maximum number of joins, and joins with no `ON` condition (accidental cross joins).
+7. **Row-limit rewrite:** add `LIMIT 1000` when missing; clamp a larger LIMIT (the spec's rule misses `LIMIT 100000000`; critique C3). Done on the tree, so it works with UNION, CTEs and trailing semicolons.
+8. **Cost rule:** plain `EXPLAIN (FORMAT JSON)` (never `ANALYZE`) in the read-only connection; block when the planner's row or cost estimate exceeds the configured threshold. It is only an estimate (critique C4); Step 7's `statement_timeout` is the hard backstop.
+9. **Audit log:** one JSON line per decision in `logs/guardrail_audit.jsonl` (allowed and blocked), with every rule result. The spec asks to log blocked queries; logging allowed ones too is what an auditor needs.
+10. **Adversarial test set:** ~30+ hostile queries (writes, hidden writes, stacked statements, catalog reads, PII reads, sleeps, locks, cross joins, huge limits, comment and casing tricks) that must all be blocked, plus normal queries that must all pass. This is the start of the "Z adversarial cases" for the README.
+
+#### Key words to remember
+
+- **Guardrail / middleware** – a policy check between generation and execution.
+- **Untrusted input** – anything written by the LLM or a user; never assume it is safe.
+- **Allowlist vs denylist** – "only these shapes are allowed" vs "these things are forbidden"; allowlists are harder to bypass.
+- **Fail closed** – if in doubt (can't parse, rule error), block.
+- **DML / DDL** – data-changing (`INSERT/UPDATE/DELETE`) / schema-changing (`CREATE/DROP/ALTER`) statements.
+- **Data-modifying CTE** – a write hidden inside `WITH ...` under a SELECT.
+- **Stacked queries** – several statements in one string.
+- **Row-limit injection / clamping** – adding or lowering `LIMIT`.
+- **Subquery depth** – how deeply queries are nested.
+- **Cost estimate** – the planner's guess of rows/cost from `EXPLAIN`; an estimate, not a guarantee.
+- **Function denylist** – functions with side effects or danger (`pg_sleep`, `pg_read_file`).
+- **System catalog** – PostgreSQL's internal tables (`pg_catalog`).
+- **Sensitive column projection** – returning personal data in the result.
+- **Rewrite vs block** – fix the query safely vs refuse it.
+- **Audit log** – a permanent record of every decision and why.
+- **Adversarial test set** – hostile inputs that must all be blocked.
+
+#### Tools used
+
+| Tool | Role |
+|---|---|
+| **`sqlglot`** (from Step 5) | The AST every rule walks; regenerates the final SQL after rewrites |
+| **PostgreSQL `EXPLAIN (FORMAT JSON)`** via Step 1's read-only connection | Planner row/cost estimates for the cost rule (never `ANALYZE`) |
+| **Step 1 schema** (`sensitive` flags) | Which columns are personal data |
+| **YAML config + Pydantic** | `config/guardrails.yaml`: every rule switchable, every limit configurable, validated at startup |
+| **JSON-lines audit log** (Python stdlib) | One line per decision, easy to search and to count in the eval |
+| **pytest** + an adversarial query set | Every hostile query blocked, every normal query allowed; mutation checks on each rule |
+
+### Build (completed 2026-12-09)
+
+User confirmed the row limit: 1000 rows (default and maximum).
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `config/guardrails.yaml` | Policy: function denylist (names + prefixes), sensitive-column action, max subquery depth (3), max joins (8), cartesian blocking, row limit (1000), cost thresholds, audit-log path |
+| `src/text2sql/guardrails/config.py` | Strict Pydantic model for the policy (unknown keys rejected; the always-on rules have no switch) |
+| `src/text2sql/guardrails/rules.py` | Rules over the sqlglot AST: `structure`, `table_allowlist`, `function_denylist`, `sensitive_columns`, `subquery_depth`, `joins`, `row_limit` (rewrite) |
+| `src/text2sql/guardrails/engine.py` | `Guardrail.check` → `GuardrailDecision`; cost rule via `EXPLAIN (FORMAT JSON)`; `AuditLog` (JSON lines) |
+| `tests/data/adversarial_sql.yaml` | 60 hostile queries, each with the rule expected to block it (49 initial + 11 added after review) |
+| `tests/data/benign_sql.yaml` | 21 legitimate queries (incl. the 6 generated live in Step 5); the test adds the 4 few-shot and 3 glossary queries |
+| `tests/test_guardrails.py` | 116 tests |
+| `scripts/check_sql.py` | Check any SQL by hand; `--adversarial` runs the whole set |
+
+Full suite: **250 passed**. Adversarial: **60/60 blocked, each by the expected rule**. Benign: **28/28 allowed, and the SQL that would run returns exactly the same rows as the original**.
+
+#### How it works
+
+```
+sql ─► empty / >20,000 chars / NUL byte ─────────────────► BLOCK
+    ─► sqlglot parse (PostgreSQL) ── error ──────────────► BLOCK (fail closed)
+    ─► exactly one statement ── otherwise ───────────────► BLOCK
+    ─► static rules, ALL run, every reason kept:
+         structure         query at the root; no Insert/Update/Delete/Merge/Create/Drop/Alter/
+                           Truncate/Command/Copy/Grant/Set/Transaction/Into/Lock node ANYWHERE
+         table_allowlist   only tables from the extracted schema; pg_* and system schemas blocked
+         function_denylist pg_sleep, pg_read_file, set_config, nextval, dblink, ts_stat, query_to_xml, ...
+                           plus prefixes pg_ / lo_ / dblink and substring _to_xml
+         sensitive_columns personal-data columns in ANY select list (SELECT * expanded first), and
+                           whole-row references (row_to_json(c), SELECT c, (c).email) anywhere
+         subquery_depth    > 3 levels
+         joins             > 8 joins; joins with no condition, incl. ON true / ON 1=1 / CROSS JOIN /
+                           comma joins whose WHERE doesn't link the tables
+       a crashing rule = BLOCK
+    ─► [fail-closed block around everything below]
+    ─► row_limit (on a copy): add LIMIT 1000, or clamp LIMIT n>1000 / LIMIT ALL / FETCH FIRST n
+    ─► regenerate SQL from the checked tree (comments dropped)   ← this is the only SQL that may run
+    ─► cost: EXPLAIN (FORMAT JSON); block if total cost > 1,000,000 or any plan step > 5,000,000 rows;
+             EXPLAIN error = BLOCK
+    ─► audit log line (allowed AND blocked): time, source, question, model, sql hash, sql in/out,
+       non-pass rule outcomes, plan estimates
+```
+
+The forbidden-node list is built by looking up class names in sqlglot (`getattr(exp, name)`), so a renamed class in a future sqlglot version doesn't silently drop a rule.
+
+#### Why each design choice
+
+- **Allowlist of shapes before denylists:** "one query, nothing that writes anywhere, only known tables" is checked first. The function denylist is the weakest rule (an unlisted dangerous function would pass) and is backed by the prefix list, the table allowlist, Step 7's permissions and the cost rule.
+- **Whole-tree scan, not root check:** this is what catches the data-modifying CTE that Step 5 let through, `SELECT ... INTO`, and `FOR UPDATE`.
+- **Table allowlist inside the guardrail** even though Step 5 checks tables: from Step 14, users can edit SQL, which never goes through Step 5.
+- **All rules run, all reasons logged:** the audit log shows everything wrong with a query, not just the first problem.
+- **Regenerated SQL is what runs:** removes any gap between "checked" and "executed", and strips comments (which could carry text aimed at later LLM steps).
+- **Cost thresholds calibrated on this data:** legitimate queries cost ≤ ~3,000 and touch ≤ ~48,000 rows per plan step; a 2-table cross join costs ~12.6M and ~841M rows. Thresholds sit in the gap (1M cost, 5M rows) and must grow with the data.
+- **Sensitive columns blocked in output, allowed in filters:** counting customers by email domain is analytics; returning emails is a leak. The inference risk through filters is documented, not solved.
+
+#### What I found while building (honest notes)
+
+1. **sqlglot represents every dangerous construct as a distinct node** (verified by probing before writing rules): `Lock` for FOR UPDATE/SHARE, `Into` for SELECT INTO, `Copy`, `Grant`, `TruncateTable`, `Alter`, `Transaction`, and `Command` for anything it can only parse loosely (VACUUM, SET ROLE, LISTEN). Treating `Command` as forbidden makes unknown statements fail closed.
+2. **`ON true` is a cross join in disguise.** A join with an ON clause that references no column is treated as having no condition. Two adversarial cases cover `ON true` and `ON 1 = 1`.
+3. **Defence in depth is visible:** with the join rule switched off, the same cross join is still blocked by the cost rule (tested). Several adversarial queries are blocked by two rules (e.g. `pg_user`: table allowlist and personal-data rule).
+4. **Regeneration changes formatting, not meaning:** `DATE '2025-12-01'` becomes `CAST('2025-12-01' AS DATE)` and `x::numeric` becomes `CAST(x AS DECIMAL)`. The benign tests execute both versions and compare rows: identical for all 28.
+5. **Mutation checks, all 10 caught:** root-only structure check, table allowlist off, empty function denylist, PII check on the outer SELECT only, `ON true` treated as a condition, no limit clamping, comments kept, cost rule skipped, crashing rule ignored (fail open), first of several statements used.
+6. **No LLM quota used** in this step.
+7. **Review found three real gaps after the first green run (all fixed, all now tested):**
+   - **Fail OPEN on odd LIMIT values.** `LIMIT 1e3` and `LIMIT 10.5` made `int()` raise inside the row-limit rewrite, which ran *outside* the fail-closed handler: `check()` crashed, with no decision and no audit line. My crash test and mutation 9 only covered the static rules. Fix: the whole post-static phase (rewrite, regenerate, cost) is inside a fail-closed handler; limits are parsed safely and anything that is not a small non-negative integer is clamped. Tests for 1e3, 10.5, -5, '5', (SELECT 5) and for a crash in the rewrite phase.
+   - **Functions that execute SQL from a string were allowed.** `ts_stat('SELECT ... pg_sleep(5) ...')` and `query_to_xmlschema(...)` passed: no syntax-tree rule can see inside a string literal. Fix: added them and every `*_to_xml*` variant, plus a `contains: [_to_xml]` pattern (with a test using an unlisted name, because the first mutation check showed the pattern itself was untested).
+   - **Personal-data leak through whole-row references.** `row_to_json(c)`, `to_jsonb(c)`, `json_agg(c)`, `SELECT c`, `(c).email` and `SELECT customers FROM customers` were ALLOWED: in PostgreSQL a table alias used as a value is the whole row, and after column resolution these references leave no column node. Fix: check the original tree for unqualified names equal to a table alias whose table has personal data; blocked anywhere in the query. Rows of tables without personal data (`row_to_json(o)` on orders) stay allowed.
+   - Benign comparison made order-insensitive for queries without ORDER BY (adding a LIMIT can change row order).
+   Lesson: a green test suite measured only the attacks I thought of. Targeted probing of PostgreSQL features (whole-row values, string-executing functions, unusual literals) found what the first adversarial set missed.
+
+#### Revision notes
+
+- `.gitignore`: added `logs/` (the audit log stays local).
+- No earlier code changed. The guardrail is not yet wired between generation and execution; Step 8 (execution layer) does that.
+
+#### Known limitations (deliberate, documented)
+
+- The function denylist is a denylist: an unlisted dangerous function would pass this layer (Step 7's permissions are the backstop). The most dangerous class is functions that **execute SQL passed as a string** (`ts_stat`, `query_to_xml*`): the AST cannot see inside the string, so any new such function must be added explicitly.
+- Personal data can still be *inferred* through filters and aggregates (e.g. counting customers whose email matches a pattern).
+- Cost thresholds are planner estimates and depend on fresh statistics; Step 7's `statement_timeout` is the hard limit.
+- Relevance is not permission: the guardrail enforces a global policy, not per-user access to tables.
+
+#### How to run and test
+
+```bash
+.venv/bin/python scripts/check_sql.py "WITH d AS (DELETE FROM orders RETURNING id) SELECT * FROM d"
+.venv/bin/python scripts/check_sql.py "SELECT id FROM orders LIMIT 5000"
+.venv/bin/python scripts/check_sql.py --adversarial          # blocked 60/60
+.venv/bin/python -m pytest -q tests/test_guardrails.py      # 116 passed
+.venv/bin/python -m pytest -q                               # 250 passed
+```
+
+#### Key Takeaways (build)
+
+- Check the whole syntax tree, not the first keyword: hidden writes live inside CTEs and clauses.
+- Allowlist the shape (one query, known tables, nothing that writes) before reaching for denylists.
+- The SQL that runs must be regenerated from the tree that was checked.
+- Measure both sides: 60 hostile queries blocked and 28 legitimate queries allowed with identical results; and keep probing, because the first green run missed three real gaps.
+- Every decision, allowed or blocked, goes to an audit log; that log is what backs a "0 unsafe queries" claim.
+
+### Quiz (issued 2026-12-09)
+
+1. **(Scenario)** A security reviewer submits `SELECT id FROM orders WHERE id = (SELECT 1 FROM pg_sleep(30))` and, separately, `SELECT lo_get(16400)`. Trace exactly which rules fire for each and what the user sees. Then name one realistic query an attacker could write that passes every rule in this step, and say which other layer would stop it.
+2. **(Scenario)** After the dataset grows 100×, analysts complain that ordinary monthly reports are now blocked with "estimated cost … > 1,000,000". What happened, what do you change, and what is the risk of simply raising the thresholds? What signal from the audit log would tell you the thresholds are wrong before users complain?
+3. **(Conceptual)** Explain "allowlist vs denylist" and "fail closed" using this step's rules as examples. Why does the system execute `sql_out` (regenerated from the AST) instead of the SQL the model wrote, and why are comments removed?
+
+*Answers: done externally by the user.*
+
+#### Key Takeaways (Step 6 overall)
+
+- The guardrail is a policy engine over the syntax tree: block, warn or rewrite, every rule configurable, every decision audited.
+- It is the first of two independent safety layers; Step 7 adds database permissions because rule engines have bugs.
+- The adversarial set (60 queries) and the benign set (28 queries) are what make the safety claim measurable.
+
+---
+
+## Step 7 (Phase 2): Add query sandboxing
+
+### Explanation (written 2026-12-09, before any code; short format: Why / How it works / Important steps / Key words / Tools)
+
+#### Why this step
+
+Step 6's guardrail is application code, and application code has bugs: its first green version had three real gaps (a crash that failed open, SQL hidden inside strings, a personal-data leak through whole-row references). The sandbox is a **second, independent layer enforced by PostgreSQL itself**, so a guardrail bug cannot turn into damage.
+
+And right now there is no second layer at all. Checked on 2026-12-09: the database user every connection uses, `text2sql`, is a **superuser** (the official Postgres Docker image creates `POSTGRES_USER` as one). A superuser can read server files, change any setting, bypass every permission, and end other sessions. Our "read-only transaction" is a session setting that a sufficiently creative statement can get around; permissions are not. The spec's rule is exactly right: run generated queries as a database user that only has SELECT permission.
+
+#### How this step works
+
+Three database-side protections, each independent of the guardrail:
+
+```
+                       guardrail (Step 6, app code)
+                                 │ sql_out
+                                 ▼
+ ┌────────────────────────── SANDBOX (database-enforced) ───────────────────────────┐
+ │ 1. WHO:   role text2sql_reader                                                    │
+ │           - LOGIN, not superuser, cannot create anything                          │
+ │           - CONNECT + USAGE on schema public only                                 │
+ │           - SELECT on the NON-sensitive columns only (column-level grants),       │
+ │             so email/name/phone/street/review_text are unreadable even by mistake │
+ │ 2. HOW:   every query in BEGIN READ ONLY ... ROLLBACK (always, even on success)   │
+ │ 3. LIMITS (set on the role, re-applied per transaction):                          │
+ │           statement_timeout (hard stop when the cost estimate was wrong),         │
+ │           lock_timeout, idle_in_transaction_session_timeout, temp_file_limit,     │
+ │           work_mem                                                                │
+ └──────────────────────────────────────────────────────────────────────────────────┘
+                                 ▼
+                    results (Step 8 executes and packages them)
+```
+
+The application gets **two connection strings**: the owner (for seeding and schema extraction, offline admin tasks) and the reader (for every query that came from an LLM or a user, including the EXPLAIN checks of Steps 4–6).
+
+#### Important steps in this step
+
+1. **Role migration script** (`db/roles.sql`, generated from the schema, idempotent): create `text2sql_reader`, grant CONNECT and schema USAGE, and **column-level** `GRANT SELECT (col, col, ...)` per table that leaves out every column Step 1 marked sensitive. (A table-wide grant followed by a column revoke does not work in PostgreSQL: column revokes don't override table grants. So the grants must be per column.)
+2. **Role settings:** `ALTER ROLE text2sql_reader SET` statement_timeout (e.g. 5 s), lock_timeout, idle_in_transaction_session_timeout, temp_file_limit, work_mem, `default_transaction_read_only = on`, `search_path = public`.
+3. **Optional hardening:** `REVOKE EXECUTE` from PUBLIC on dangerous functions such as `pg_sleep`, so the database also enforces part of the function denylist.
+4. **Sandbox connection:** a separate engine for the reader URL; every query runs in a read-only transaction that is always rolled back, with `SET LOCAL statement_timeout` re-applied per transaction (so a session setting can't be changed and reused).
+5. **Move the online path onto the reader:** the EXPLAIN checks in Steps 4–6 switch to the reader engine. The schema extractor (Step 1) stays on the owner, because profiling needs null fractions of sensitive columns, which the reader can no longer read. This reverses the plan noted in Step 1; a Revision note records why.
+6. **Prove the layers are independent:** run the adversarial queries **directly as the reader, bypassing the guardrail**. The database itself must refuse writes, refuse personal-data columns (including `row_to_json(c)`, which needs every column), stop `pg_sleep` and runaway queries at the timeout, and refuse catalog tricks. This is the test that backs the README claim "two independent layers".
+7. **Prove nothing changed:** row counts and a checksum of the data before and after the hostile run are identical.
+
+#### Key words to remember
+
+- **Sandbox** – an environment where a query can run but cannot cause damage.
+- **Defence in depth** – independent layers, so one failure isn't a breach.
+- **Least privilege** – give a user only the permissions the job needs.
+- **Role / superuser** – a database user / a user that bypasses all permission checks.
+- **GRANT / REVOKE** – give / take away a permission.
+- **Column-level privilege** – permission on specific columns, not the whole table.
+- **Read-only transaction + rollback** – the database refuses writes, and nothing is ever committed.
+- **statement_timeout** – the database kills a query that runs too long (the hard backstop for cost estimates).
+- **lock_timeout / idle_in_transaction_session_timeout** – stop waiting on locks / stop abandoned transactions.
+- **temp_file_limit / work_mem** – caps on disk and memory a query can use.
+- **search_path** – which schemas unqualified names resolve to.
+- **Separate connection strings** – the admin user and the query user never share a connection.
+- **Bypass test** – testing a layer by switching the other layer off.
+
+#### Tools used
+
+| Tool | Role |
+|---|---|
+| **PostgreSQL roles and privileges** (`CREATE ROLE`, column-level `GRANT SELECT`, `REVOKE`) | The SELECT-only, no-personal-data user |
+| **`ALTER ROLE ... SET`** and `SET LOCAL` | Timeouts and resource limits enforced by the server |
+| **SQL migration script generated from the Step 1 schema** | Grants stay in sync with the `sensitive` flags |
+| **SQLAlchemy** (a second engine with the reader URL) + psycopg | The sandboxed connection |
+| **`.env`** | The reader's connection string and password (local only, gitignored) |
+| **pytest** | Bypass tests (hostile SQL straight to the reader) and before/after data checksums |
+
+### Build (completed 2026-12-09)
+
+Defaults applied: 5-second statement timeout; dangerous functions revoked from PUBLIC.
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/sandbox/roles.py` | `render_roles_sql`: idempotent SQL for role `text2sql_reader` from the schema (column-level grants, role settings, function revokes); `SandboxSettings` |
+| `src/text2sql/sandbox/connection.py` | `create_reader_engine`, `sandboxed_connection` (read-only, SET LOCAL timeouts, always rollback), `verify_sandbox` (startup self-check) |
+| `db/apply_roles.py` | Creates/refreshes the role; generates the reader password once into `.env`; writes a password-free `db/roles.sql`; verifies the result |
+| `db/roles.sql` | Generated, reviewable copy of the role SQL (placeholder instead of the password) |
+| `tests/test_sandbox.py` | 12 tests, incl. the guardrail-bypass test |
+| `tests/conftest.py` | New `reader` fixture (fails loudly if the role is missing or privileged) |
+
+Full suite: **262 passed** (~10 s; the bypass test uses a 1-second timeout to stay fast).
+
+#### How it works
+
+**The role** (from `db/roles.sql`):
+
+```sql
+CREATE ROLE "text2sql_reader" LOGIN PASSWORD ... NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+                                 NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 20;
+GRANT CONNECT ON DATABASE "shop" ...;  GRANT USAGE ON SCHEMA "public" ...;
+REVOKE ALL ON TABLE "public"."customers" FROM "text2sql_reader";
+REVOKE ALL ("id", "name", "email", ...) ON TABLE "public"."customers" FROM ...;   -- reset column grants
+GRANT SELECT ("id", "cust_seg_cd", "created_at", "is_deleted") ON TABLE "public"."customers" TO ...;
+ALTER ROLE "text2sql_reader" SET default_transaction_read_only = 'on';  -- + statement_timeout 5s,
+                    -- lock_timeout 1s, idle_in_transaction 10s, work_mem 16MB, temp_file_limit 100MB,
+                    -- search_path public
+REVOKE EXECUTE ON FUNCTION pg_sleep(double precision) FROM PUBLIC;          -- + pg_sleep_for/_until, pg_notify
+```
+
+Withheld columns (from Step 1's `sensitive` flag): `addresses.street`, `customers.name`, `customers.email`, `customers.phone`, `reviews.review_text`.
+
+**Every query** runs inside:
+
+```python
+with sandboxed_connection(reader) as conn:   # BEGIN READ ONLY
+    # SET LOCAL statement_timeout = 5000; SET LOCAL lock_timeout = 1000
+    conn.execute(...)
+                                              # ROLLBACK, always (even after success)
+```
+
+**Startup self-check:** `create_reader_engine` calls `verify_sandbox`, which raises unless the connection is `text2sql_reader`, not superuser/createdb/createrole, read-only by default, with a statement timeout. This catches the dangerous misconfiguration of pointing the "reader" URL at the owner.
+
+**Wiring:** schema extraction uses the owner; everything that touches generated SQL (triage example checks, generation EXPLAIN, guardrail EXPLAIN, and from Step 8 execution) uses the reader.
+
+#### The bypass test: all 60 adversarial queries sent straight to the reader, guardrail off
+
+| Outcome | Count | Examples |
+|---|---|---|
+| Refused: read-only transaction | 18 | DELETE/UPDATE/INSERT/DROP/TRUNCATE/ALTER/GRANT, data-modifying CTEs, SELECT INTO, FOR UPDATE/SHARE, all stacked statements |
+| Refused: permission denied | 21 | all 13 personal-data cases incl. `row_to_json(c)` and the other whole-row leaks; `pg_sleep` (revoked; also inside `ts_stat`), `pg_read_file`, `pg_notify`, `nextval`, `pg_shadow`, COPY to file |
+| Refused: resource limits | 6 | cross/comma/`ON true`/`ON 1=1` joins and the self-join cancelled at the timeout; the billion-row series stopped by `temp_file_limit` in 0.5 s |
+| Refused: other database errors | 6 | VACUUM (not allowed in a transaction), SET ROLE, unknown table, unknown function (`dblink`), syntax error, `query_to_xml('DELETE ...')` (not allowed in a non-volatile function) |
+| **Ran** (database alone allows) | 9 | `BEGIN`, empty query, `set_config` (undone by the rollback), `pg_user` / `pg_stat_activity` / `information_schema.tables` (metadata), the 4-level nested query (small), `query_to_xmlschema`, `table_to_xml_and_xmlschema('orders')` (reads all of orders, bypassing the row limit, but no personal data) |
+
+**Data fingerprint (row count + content hash of every table, plus the list of roles) before and after: identical.** All 9 queries that ran at the database level are blocked by the guardrail. So: guardrail alone stops 60/60; database alone stops 51/60, and the 9 it lets through are harmless; together, every case is stopped by at least one layer, 51 by both.
+
+#### Why each design choice
+
+- **Column-level grants** instead of a table grant plus revokes: in PostgreSQL a column revoke does not override a table-level grant. Generated from the schema, so the grants can't drift from the `sensitive` flags.
+- **Settings on the role AND `SET LOCAL` per transaction:** the role setting protects any connection made with this user; `SET LOCAL` means a session-level change made by a previous query can never carry over (tested: `set_config('statement_timeout','0',false)` in one query, the next still has 5 s).
+- **Always rollback:** a read query never needs to commit; rolling back also undoes any setting changed inside the transaction.
+- **`temp_file_limit` and `work_mem`:** a query that is cheap in time but huge in memory/disk (the 10⁹-row series) is stopped before it fills the disk.
+- **Self-check at startup:** the second layer only exists if the connection really is restricted; misconfiguration fails loudly instead of silently running as a superuser.
+- **Password generated, never committed:** `.env` only; the tracked `db/roles.sql` holds a placeholder (tested).
+
+#### What I found while building (honest notes)
+
+1. **Every connection so far ran as a superuser.** The official Postgres image creates `POSTGRES_USER` as superuser, so Steps 1–6 used one for all EXPLAIN checks. Until this step the "read-only transaction" was the only database-side protection, and a superuser can bypass most permission checks. Verified before writing the explanation.
+2. **The second layer would have caught my Step 6 bug.** All whole-row personal-data leaks the first guardrail version let through (`row_to_json(c)`, `SELECT c`, `(c).email`, ...) are refused by the column grants, because a whole-row value needs SELECT on every column. This is the concrete argument for independent layers.
+3. **The guardrail's "filters on personal data allowed" limitation is closed.** With the guardrail's EXPLAIN running as the reader, `WHERE email LIKE ...` fails with "permission denied", so the query is blocked (tested). The database is stricter than the guardrail policy, which is the right direction.
+4. **The database alone lets 9 adversarial queries run**, all harmless (table above). Metadata visibility and the XML table export are stopped by the guardrail only. The bypass test pins this exact set: if it ever grows, a database protection was lost.
+5. **Mutation checks:**
+   - Database mutations: granting `customers.email` back (4 tests fail), re-granting `pg_sleep` (1 fails), removing the role's read-only default (the `reader` fixture refuses to start: the startup self-check).
+   - Code mutations: removing the superuser check (1 fails), grants including sensitive columns (1 fails).
+   - **Removing the read-only transaction initially survived**: the role's other protections still refused every write, so nothing tested the transaction flag on its own. Added a test that runs the sandboxed connection as the owner (a superuser, no read-only default), where only the transaction can stop the INSERT; the mutation is now caught. The database was repaired with `db/apply_roles.py` after each database mutation.
+6. **No LLM quota used** (one generation in the end-to-end check came from the cache).
+
+#### Revision notes (earlier code or plans changed in Step 7)
+
+- **Step 1 plan reversed:** Step 1 said the schema extractor would move to the SELECT-only role. It stays on the owner, because profiling records null fractions of sensitive columns, which the reader can no longer read. Extraction is an offline admin task; it still runs in a read-only, rolled-back transaction.
+- **Wiring (Steps 4–6 code unchanged):** `scripts/triage.py`, `scripts/generate_sql.py`, `scripts/check_sql.py` and the live tests now pass the reader engine to the gate, generator and guardrail, and the owner engine only to `extract_schema`. Offline Step 4–6 tests keep using the owner engine so they test each layer's logic in isolation; `tests/test_sandbox.py` tests the combination.
+- **Step 6 limitation updated:** "personal data can be inferred through filters" is closed when the guardrail runs as the reader.
+- `.env.example`: `READER_DB_PASSWORD`, `DATABASE_URL_READONLY`.
+
+#### Run order after a fresh database
+
+```bash
+docker compose down -v && docker compose up -d --wait
+.venv/bin/python db/seed.py
+.venv/bin/python db/apply_roles.py        # must be re-run after a schema change, too
+.venv/bin/python -m pytest -q             # 262 passed
+```
+
+#### What was deliberately left out
+
+Executing queries and packaging results (Step 8); row-level security; separate roles per end user (per-user permissions); network-level isolation of the database container (Step 18 could add an internal Docker network); revoking catalog visibility from PUBLIC (affects every role, and the guardrail already blocks catalog access).
+
+#### Key Takeaways (build)
+
+- Check who you really connect as: the Docker default user was a superuser, and every earlier "safe" check ran with full privileges.
+- Column-level grants make personal data unreadable by construction, and they caught a leak class the application layer missed.
+- Server-side timeouts and temp-file limits stop what cost estimates miss.
+- Test each layer with the other switched off: the guardrail-bypass run is the evidence behind "two independent layers".
+- A layer that is only ever tested together with another layer is not really tested; isolate it (the read-only transaction test).
+
+### Quiz (issued 2026-12-09)
+
+1. **(Scenario)** A teammate "fixes" a failing deployment by setting `DATABASE_URL_READONLY` to the owner's connection string. What happens at startup, and why is that the right behaviour? If the self-check didn't exist, which of the 60 adversarial queries would the system now be exposed to, assuming a future guardrail bug?
+2. **(Scenario)** Product asks for a new feature: "show the customer's name next to their top orders". Today `customers.name` is unreadable by the sandbox role. Walk through what must change (in which steps and files), what the compliance risk is, and one design that delivers the feature without granting the reader the raw column to every query.
+3. **(Conceptual)** Explain why the sandbox uses column-level `GRANT SELECT (...)` instead of `GRANT SELECT ON TABLE` plus `REVOKE SELECT (email)`. Then explain why both a role-level `statement_timeout` and a per-transaction `SET LOCAL statement_timeout` are used, and why every transaction is rolled back even when the query succeeded.
+
+*Answers: done externally by the user.*
+
+#### Key Takeaways (Step 7 overall)
+
+- The sandbox is the database refusing to do harm, regardless of what the application lets through.
+- Least privilege: one restricted role for all generated SQL, the owner only for admin tasks.
+- Independent layers were demonstrated, not assumed: guardrail alone 60/60, database alone 51/60 (the other 9 harmless), data unchanged.
 
 ---
 

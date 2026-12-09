@@ -33,3 +33,16 @@ def engine():
 @pytest.fixture(scope="session")
 def schema(engine):
     return extract_schema(engine)
+
+
+@pytest.fixture(scope="session")
+def reader():
+    """The Step 7 sandbox role. Every LLM- or user-written query runs as this user."""
+    from text2sql.sandbox import SandboxMisconfigured, create_reader_engine
+
+    try:
+        eng = create_reader_engine()  # also verifies it is really restricted
+    except SandboxMisconfigured as exc:
+        pytest.fail(f"{exc}. Run: python db/apply_roles.py", pytrace=False)
+    yield eng
+    eng.dispose()
