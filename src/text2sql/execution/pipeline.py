@@ -30,6 +30,7 @@ from text2sql.generation import SQLGenerator
 from text2sql.guardrails import AuditLog, Guardrail
 from text2sql.llm.base import LLMError
 from text2sql.sandbox import SandboxSettings, verify_sandbox
+from text2sql.verification import VerificationResult
 
 log = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ class PipelineConfig:
 class QueryPipeline:
     def __init__(self, generator: SQLGenerator, guardrail: Guardrail, reader: Engine,
                  config: PipelineConfig | None = None, audit: AuditLog | None = None,
-                 sandbox: SandboxSettings | None = None):
+                 sandbox: SandboxSettings | None = None, verifier=None):
         seen: set[int] = set()
         for eng in (reader, guardrail.engine, generator.engine):
             if eng is not None and id(eng) not in seen:
@@ -53,6 +54,7 @@ class QueryPipeline:
         self.config = config or PipelineConfig()
         self.audit = audit or AuditLog(self.config.audit_log)
         self.sandbox = sandbox
+        self.verifier = verifier  # Step 9; optional so the pipeline works (and is tested) without it
 
     # ------------------------------------------------------------------ public
     def run(self, question: str, *, already_clarified: bool = False) -> QueryResponse:
@@ -145,7 +147,27 @@ class QueryPipeline:
             if ex.truncated:
                 d.warnings.append(f"Only the first {cap} rows are shown; more rows matched.")
             d.explanation, d.assumptions = gen.explanation, gen.assumptions
+            if self.verifier is not None:
+                self._verify(d, gen)
             return d.finish("ok", f"{ex.row_count} row(s)" + (" (truncated)" if ex.truncated else ""))
+
+
+    def _verify(self, d: "_Draft", gen) -> None:
+        """Step 9 signal. Runs only for queries that executed, verifies the MODEL's SQL (not the
+        guardrail's rewrite), and can never change the outcome or raise: a failed check is
+        reported as 'unverified', which must not read as a pass."""
+        try:
+            res = d.timed("verification_ms", lambda: self.verifier.verify(
+                d.question, gen.sql, assumptions=gen.assumptions))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("verification crashed (request %s)", d.request_id)
+            res = VerificationResult(status="unverified", reason=f"verification failed ({type(exc).__name__})")
+        d.verification = res
+        d.llm_calls += res.llm_calls
+        if res.status == "unverified":
+            d.warnings.append("This answer could not be checked against your question: " + res.reason)
+        elif res.low_confidence:
+            d.warnings.append("The SQL may not answer your question as asked: " + (res.summary or res.reason))
 
 
 class _Draft:
@@ -169,7 +191,9 @@ class _Draft:
         self.blocked_reasons: list[str] = []
         self.clarification: list = []
         self.error: ErrorInfo | None = None
-        self.timings = {"generation_ms": 0.0, "guardrail_ms": 0.0, "execution_ms": 0.0, "total_ms": 0.0}
+        self.verification: VerificationResult | None = None
+        self.timings = {"generation_ms": 0.0, "guardrail_ms": 0.0, "execution_ms": 0.0,
+                        "verification_ms": 0.0, "total_ms": 0.0}
         self.internal_error_type: str | None = None
 
     def timed(self, key: str, fn):
@@ -202,7 +226,7 @@ class _Draft:
             truncated=ex.truncated if ex else False, row_cap=self.row_cap, frame=ex.frame if ex else None,
             plan=self.plan, plan_text=render_plan(self.plan_tree), plan_tree=self.plan_tree,
             warnings=self.warnings, blocked_reasons=self.blocked_reasons,
-            clarification=self.clarification, error=self.error,
+            clarification=self.clarification, error=self.error, verification=self.verification,
             timings=Timings(**{k: round(v, 1) for k, v in self.timings.items()}),
             result_sha256=digest,
         )
@@ -222,13 +246,19 @@ class _Draft:
             "error": r.error.model_dump() if r.error else None,
             "security_signal": bool(r.error and r.error.security_signal),
             "internal_error_type": self.internal_error_type,
+            "verification": ({"status": v.status, "similarity": v.similarity, "judge_used": v.judge_used,
+                              "conflicts": v.conflicts, "models": v.models, "reason": v.reason}
+                             if (v := r.verification) else None),
             "timings": r.timings.model_dump(),
         }
 
 
-def build_pipeline(reader: Engine, schema, llm, config: PipelineConfig | None = None) -> QueryPipeline:
+def build_pipeline(reader: Engine, schema, llm, config: PipelineConfig | None = None,
+                   verify: bool = True) -> QueryPipeline:
     """Standard wiring. Everything that touches generated SQL uses the READER engine."""
     from text2sql.generation import build_generator
+    from text2sql.verification import build_verifier
 
     generator = build_generator(reader, schema, llm)
-    return QueryPipeline(generator, Guardrail(schema, reader), reader, config=config)
+    verifier = build_verifier(schema, llm) if verify else None
+    return QueryPipeline(generator, Guardrail(schema, reader), reader, config=config, verifier=verifier)

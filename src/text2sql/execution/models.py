@@ -7,6 +7,7 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
 from text2sql.ambiguity.models import InterpretationOption
+from text2sql.verification.models import VerificationResult
 
 Outcome = Literal[
     "ok",
@@ -41,6 +42,7 @@ class Timings(BaseModel):
     generation_ms: float = 0.0
     guardrail_ms: float = 0.0
     execution_ms: float = 0.0
+    verification_ms: float = 0.0
     total_ms: float = 0.0
 
 
@@ -87,6 +89,7 @@ class QueryResponse(BaseModel):
     warnings: list[str] = []
     blocked_reasons: list[str] = []
     clarification: list[InterpretationOption] = []
+    verification: VerificationResult | None = None   # Step 9: does the SQL answer the question?
     error: ErrorInfo | None = None
 
     timings: Timings = Timings()

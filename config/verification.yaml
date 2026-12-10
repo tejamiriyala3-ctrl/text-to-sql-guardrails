@@ -1,0 +1,15 @@
+# Step 9: SQL-to-question verification. Thresholds are CALIBRATED on config/verification_set.yaml
+# (see scripts/verify_set.py), never guessed; the journal records the measurement they came from.
+version: 1
+
+similarity:
+  # cosine similarity (bge-small-en-v1.5) between the user's question and the back-translated one
+  aligned_min: 0.88     # at or above (and no code-detected conflict): aligned, no judge call
+  diverged_max: 0.60    # below: diverged, no judge call
+                        # in between, or any conflict: ask the judge
+
+facts:
+  enabled: true         # deterministic checks of the question against the SQL (years, months, limits, order)
+
+judge:
+  enabled: true         # false = never spend the extra LLM call; grey-zone cases become "partial"

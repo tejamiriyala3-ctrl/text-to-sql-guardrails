@@ -180,7 +180,7 @@ Tick a step only when its section (explain + build + quiz questions issued) is c
 - [x] Step 8 (Phase 2): Build the execution layer
 
 **Phase 3: Hallucination Detection System**
-- [ ] Step 9 (Phase 3): SQL-to-question verification
+- [x] Step 9 (Phase 3): SQL-to-question verification
 - [ ] Step 10 (Phase 3): Result sanity checking
 - [ ] Step 11 (Phase 3): Multi-query validation
 - [ ] Step 12 (Phase 3): Confidence scoring system
@@ -2104,6 +2104,140 @@ The HTTP API (Step 13); confidence scores (Step 12); sanity checks (Step 10); a 
 
 - The pipeline is the first place the layers meet; it is tested with each layer deliberately failing (a guardrail that allows everything, a hostile repair, an outage) rather than only on the happy path.
 - Typed outcomes and one audit line per request make every failure explainable after the fact.
+
+## Step 9 (Phase 3): SQL-to-question verification
+
+### Explanation (written 2026-12-10, before any code; short format: Why / How it works / Important steps / Key words / Tools)
+
+#### Why this step
+
+- **Valid SQL can still answer the wrong question.** Steps 5-8 prove the SQL parses, uses real columns, passes the guardrail and runs. None checks that it means what the user asked: a query counting 2024 orders for a 2025 question, or sorting ascending for "top", passes every earlier layer and returns confident-looking numbers.
+- **A model checks its own work badly.** Asking the generator "is your SQL right?" gets "yes" almost every time, which is why `self_confidence` is only a weak signal.
+- **Back-translation turns an unfalsifiable check into a comparison:** a second call sees only the SQL and says what question it answers; if that differs from what the user asked, something drifted.
+- **It is the first input to Step 12's confidence score,** and the only one that looks at intent rather than syntax or data.
+
+#### How this step works
+
+1. After the guardrail allows a query, an LLM call that has **not seen the original question** reads the SQL and returns a plain-English question plus the metric, filters, grouping, ordering and limit it read.
+2. A comparison sets the original against the back-translated question and produces an alignment score, a verdict (aligned / partial / diverged) and a list of specific mismatches.
+3. A low score does not block the query. It marks the result low-confidence and carries the reasons to the user.
+4. The result becomes a field on the response and a line in the audit log, for Step 12.
+5. The threshold is measured on a labelled set of correct queries and deliberately broken copies, not guessed.
+
+#### Important steps in this step
+
+- Blindness is the whole point: a test must prove the original question and the model's own explanation never reach the back-translation prompt.
+- Verify the model's SQL, not the guardrail's `sql_out` (its added `LIMIT 1001` and `CAST(...)` rewrites would pollute the back-translation).
+- Comparison method (a choice): A = LLM judge on every query; B = embeddings plus a hard-fact check, judge only in the grey zone (recommended, applied).
+- Quota: a question now costs triage + generation + back-translation (+ judge); the free tier is 50 requests a day.
+- Give the judge what the SQL cannot carry: the as-of date, clarified interpretation, glossary meanings.
+- Treat the SQL as untrusted text inside delimiters (its string literals can hold the user's words).
+- Build a measurement set by breaking correct SQL with syntax-tree edits (wrong year, flipped sort, dropped filter, swapped aggregate, ...) and measure detection and false-alarm rates.
+- Known limits: a wrong business definition applied consistently when writing and reading (correlated error); data-dependent errors (Step 10).
+
+#### Key words to remember
+
+Back-translation; round-trip consistency; blind verification; intent mismatch; alignment score, verdict, mismatch list; judge versus embedding similarity; grey zone; correlated error; mutation set; detection rate and false-alarm rate; signal, not gate.
+
+#### Tools used
+
+The existing LLM client (structured output, cache); fastembed with bge-small-en-v1.5; sqlglot (mutation set, fact extraction); Pydantic 2; pytest with the FakeLLM. No new dependencies.
+
+### Build (completed 2026-12-10)
+
+**Result:** every query that executes now carries a `verification` field: `aligned`, `partial`, `diverged` or `unverified`, with reasons. It is a signal, never a gate: the rows are still returned. **410 offline tests pass** (340 before + 70 new). Measured on a labelled set (12 correct queries, 24 deliberately broken copies): **0 of 12 correct queries flagged, 23 of 24 wrong ones flagged**, the judge needed for 29 of 36.
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/verification/verifier.py` | `SQLVerifier.verify(question, sql)`, the pure `decide()` and `needs_judge()` rules, `build_verifier` |
+| `src/text2sql/verification/facts.py` | Deterministic checks of the question against the SQL: years, months, quarters, LIMIT, sort direction, one-sided date ranges |
+| `src/text2sql/verification/models.py` | `BackTranslation`, `JudgeVerdict`, `Mismatch`, `VerificationResult`, `VerifierConfig` |
+| `src/text2sql/verification/mutations.py` | 8 controlled breakages of correct SQL (`year_shift`, `flip_order`, `drop_filter`, `swap_agg`, `change_limit`, `change_literal`, `swap_column`, `drop_distinct`) |
+| `config/verification.yaml` | Thresholds (similarity 0.88 / 0.60), switches for the facts check and the judge |
+| `config/verification_set.yaml` | 12 (question, correct SQL) pairs; not the few-shot examples (D9) |
+| `scripts/verify_set.py` | Live measurement: detection rate, false-alarm rate, judge calls, similarity ranges |
+| `tests/test_verification.py` | 70 tests |
+
+#### How it works
+
+```
+question + model's SQL (after the guardrail allowed it and it executed)
+  1. facts      question vs SQL, deterministic, free          -> list of conflicts
+  2. back-translate   LLM sees ONLY SQL + schema notes + glossary; never the question
+  3. similarity   cosine(question, back-translation), local bge-small
+  4. judge (only if needed)   conflict, or similarity in the grey zone [0.60, 0.88)
+  5. decide       pure function -> aligned / partial / diverged / unverified
+```
+
+- **Fast path:** similarity at least 0.88 and no conflict: aligned with one LLM call. Below 0.60: diverged with one call. Otherwise, or on any conflict, a second call (the judge) decides. The judge is told the as-of date, the glossary meanings, the author's stated assumptions, the user's clarification, and what the code found.
+- **The judge cannot erase a code-found conflict:** if it says "aligned" while a conflict exists, the result is `partial`.
+- **Failures never read as a pass:** back-translation unavailable gives `unverified` (or `partial` if code found a conflict); judge unavailable gives `partial`. `unverified` adds a warning to the response.
+- **In the pipeline:** it runs only after a successful execution, on the MODEL's SQL (not the guardrail's `LIMIT 1001` / `CAST` rewrite), and a crash inside it becomes `unverified`. The response gets `verification` and `timings.verification_ms`; the audit line gets a verification summary; a low-confidence result adds a warning naming the conflicts.
+
+#### Measurement (config/verification_set.yaml, `scripts/verify_set.py`)
+
+| | Result |
+|---|---|
+| Correct queries flagged (false alarms) | 0 / 12 |
+| Wrong queries flagged | 23 / 24 (first run before the one-sided-bound rule: 21 / 24) |
+| By kind | change_limit 3/3, change_literal 2/2, drop_distinct 1/1, drop_filter 4/4, flip_order 4/4, swap_agg 3/3, year_shift 5/5, **swap_column 1/2** |
+| Judge calls | 29 of 36 items; 14 items carried a code-detected conflict |
+| Similarity, correct queries | min 0.80, median 0.89, max 0.99 |
+| Similarity, wrong queries | min 0.64, median 0.82, max 0.91 |
+| Threshold check | at `aligned_min = 0.88`: 7 of 12 correct queries take the fast path, 0 wrong ones slip through (highest wrong query without a conflict: 0.849) |
+
+Models: `meta/muse-ember-1.1:free` answered nearly every call; one other free model answered two.
+
+#### Why each design choice
+
+- **Blind back-translation:** if the reader sees the question it rationalises toward it. A test asserts the question and the generator's own explanation never reach that prompt.
+- **Facts before embeddings:** measured on the real model, "March 2024" scores 0.918 against "March 2025", while a correct paraphrase scores 0.892. The embedding ranks the wrong query above the right one; only the deterministic check sees the year.
+- **Judge only when needed:** it costs a second free-tier request (50 a day). A question now costs triage + generation + back-translation, plus the judge about four times in five on this set.
+- **Ordinal score (1.0 / 0.5 / 0.0), not a probability:** nothing here is calibrated into one. Step 12 gets the status and the raw similarity.
+- **Thresholds from data, not feel:** the correct and wrong similarity ranges overlap (0.80-0.99 against 0.64-0.91), so no threshold can separate them alone; they only decide who is allowed to skip the judge.
+
+#### What I found while building (honest notes)
+
+1. **The explanation's hard-fact check was redesigned.** Step 9's explanation said code would compare the two questions. A back-translated half-open range ("before 2026-01-01") names the exclusive end year, which breaks a year comparison. The check now compares the user's question with the SQL itself (date literals, `EXTRACT`, `LIMIT`, `ORDER BY`), which is exact. It only understands those forms; anything else (`to_char`, `date_trunc`) can raise a false conflict, so a conflict is routed to the judge, never treated as a verdict.
+2. **The first measurement missed three wrong queries,** including two "dropped filter" mutants that left `order_date >= '2025-03-01'` with no upper bound. They had similarity 0.91 and 0.88 and took the fast path. I added a one-sided-bound conflict (exempting "since", "after", "from" and similar words), reran, and both are caught (21 to 23 of 24). That change followed the data; it was not tuned to a number.
+3. **The remaining miss is a real ambiguity, not a bug:** `AVG(total_amount)` became `AVG(subtotal_amount)` for "average order value". The judge accepted it because the semantic layer never defines "order value". I left it as a miss. The fix belongs in `semantic_layer.yaml` (a glossary term), and I'll log it as a candidate.
+4. **Same model, same blind spot:** muse-ember answered nearly every call (generation, back-translation and judge). The explanation promised a way to prefer a different model for the verifier; it is not built (see what was left out).
+5. **A judge call is slow:** the live end-to-end run spent about 8 seconds in verification.
+6. **The measurement set is small:** 24 wrong examples from 8 mutation kinds. "0 slipped through" means none in this set, with a 0.03 margin to the highest wrong similarity. The thresholds are provisional until the Step 16 golden set.
+7. **Mutation checks: 17 of 17 caught.** The back-translator seeing the question, conflicts not forcing the judge, the judge erasing a conflict, a missing judge or missing similarity reading as aligned, verifying the guardrail's rewrite instead of the model's SQL, each fact rule switched off (year, whole year, one-sided bound, its "since" exemption, direction, limit), SQL not neutralised in the prompt, clarification not split off, the threshold boundary, a verifier crash propagating, and `unverified` without a warning.
+8. **A tooling slip:** my first background run printed nothing for ten minutes because Python buffered its output (fixed with `-u` on the rerun).
+
+#### Revision notes (earlier code changed in Step 9)
+
+- **Step 8:** `QueryResponse` gained `verification`; `Timings` gained `verification_ms`; `QueryPipeline` takes an optional `verifier` (default none, so every Step 8 test is unchanged and passes); the audit line gained a `verification` summary; `build_pipeline(verify=True)` now wires the verifier, so a live question costs one to two extra LLM calls. `scripts/ask.py` prints the verification.
+- No change to Steps 1-7.
+- **Dependencies:** none.
+
+#### What was deliberately left out
+
+Blocking on low alignment; preferring a different model for the verifier; verifying every candidate in Step 11; calibrating the thresholds on the real golden set (Step 16); a glossary entry for "order value".
+
+#### Key Takeaways (build)
+
+- An embedding measures topic, not truth: it ranked the wrong year above a correct paraphrase. Pair it with exact checks wherever the answer hinges on a number.
+- Measure the verifier like any model: false alarms and detection rate on labelled right and wrong examples.
+- A missing check must never look like a passing one: `unverified` and `partial` exist so an outage cannot pass for success.
+- Deterministic findings route to the judge, and the judge cannot silently overrule them.
+
+### Quiz (issued 2026-12-10)
+
+1. **(Scenario)** A user asks "How many orders were placed in 2025?" and the model writes SQL that filters 2024. The back-translation scores 0.93 similarity to the question. Walk through what this pipeline does, step by step: which component catches it, whether the judge is called and why, what the response contains, and whether the user still gets rows. Then say what changes if the SQL expresses the year as `to_char(order_date, 'YYYY') = '2024'`.
+2. **(Scenario)** The free-tier daily cap is hit in the middle of a request. Describe the result for each of these: (a) the back-translation call fails and the code found no conflict; (b) it fails and the code found a year conflict; (c) the back-translation works but the judge call fails. Why must (a) not be reported as "aligned", and what should Step 12's confidence score do with a missing signal?
+3. **(Conceptual)** Why must the back-translator never see the original question? Give one kind of error this verifier cannot catch because the same model both wrote and read the SQL (the measured `AVG(subtotal_amount)` miss is an example), and say which mechanisms elsewhere in the project (Steps 10-11 or the semantic layer) address it. Finally, why were the thresholds chosen on a mutation set instead of fixed at "0.9 feels right", and what is the limit of a 24-example set?
+
+*Answers: done externally by the user.*
+
+#### Key Takeaways (Step 9 overall)
+
+- Back-translation checks intent, the one thing the earlier syntax, safety and execution layers cannot.
+- Cheap, exact checks first, an LLM only where they are not decisive, and an honest "unverified" when nothing could be checked.
 
 ---
 

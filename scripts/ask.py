@@ -40,11 +40,22 @@ def show(r: QueryResponse, max_rows: int = 15) -> None:
     if r.columns:
         print(f"\n{r.row_count} row(s){' (truncated at ' + str(r.row_cap) + ')' if r.truncated else ''}:")
         print(r.frame.head(max_rows).to_string(index=False))
+    if r.verification:
+        v = r.verification
+        print(f"\nverification: {v.status}" + (f" (similarity {v.similarity})" if v.similarity is not None else "")
+              + (f"   judge used" if v.judge_used else ""))
+        if v.back_translation:
+            print(f"  the SQL reads as: {v.back_translation.question}")
+        for c in v.conflicts:
+            print(f"  conflict: {c}")
+        for m in v.mismatches:
+            print(f"  {m.severity} {m.aspect}: asked {m.asked!r}, SQL {m.sql_does!r}")
+        print(f"  {v.reason}")
     if r.plan_text:
         print("\nplan (estimate):\n  " + r.plan_text.replace("\n", "\n  "))
     t = r.timings
     print(f"\ntimings ms: generation {t.generation_ms}  guardrail {t.guardrail_ms}  "
-          f"execution {t.execution_ms}  total {t.total_ms}")
+          f"execution {t.execution_ms}  verification {t.verification_ms}  total {t.total_ms}")
 
 
 def main() -> None:

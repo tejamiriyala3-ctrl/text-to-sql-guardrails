@@ -3,7 +3,7 @@
 **Read this file first at the start of every session, before doing anything else.**
 Companion file: `PROJECT_JOURNAL.md` (append-only, full detail). Spec: `Project_2_Text_to_SQL.docx`.
 
-Last updated: 2026-12-10 (Steps 1–8 complete; 340 offline tests; end-to-end pipeline works: question -> generate -> guardrail -> sandbox -> QueryResponse; Steps 3–7 pushed to GitHub, Step 8 NOT pushed; next: explain step 9)
+Last updated: 2026-12-10 (Steps 1–9 complete; 410 offline tests; pipeline now verifies SQL-vs-question by blind back-translation; measured 23/24 wrong flagged, 0/12 correct flagged; Steps 1–9 pushed to GitHub; next: explain step 10)
 
 ## Working protocol
 - `explain step N` → no code, then stop. FORMAT FROM STEP 4 ONWARD (user, 2026-12-08): only (1) Why this step, (2) How this step works, (3) Important steps in this step, (4) Key words to remember, (5) Tools used. Nothing else (no Bigger Picture / Production Reality sections). Journal uses the same format.
@@ -44,7 +44,7 @@ Legend: E = explained, B = built, Q = quiz questions issued.
 | 6 | 2 | Guardrail middleware | x | x | issued (answered externally) |
 | 7 | 2 | Query sandboxing | x | x | issued (answered externally) |
 | 8 | 2 | Execution layer | x | x | issued (answered externally) |
-| 9 | 3 | SQL-to-question verification | | | |
+| 9 | 3 | SQL-to-question verification | x | x | issued (answered externally) |
 | 10 | 3 | Result sanity checking | | | |
 | 11 | 3 | Multi-query validation | | | |
 | 12 | 3 | Confidence scoring | | | |
@@ -109,9 +109,13 @@ Legend: E = explained, B = built, Q = quiz questions issued.
 | tests/test_sandbox.py | 12 tests incl. guardrail-bypass run with data fingerprint | 7 |
 | src/text2sql/execution/ (executor, serialize, plan, models, pipeline) | execute_query (capped, classified errors), JSON-safe serialiser, plan renderer, QueryResponse, QueryPipeline + audit line | 8 |
 | tests/test_execution.py | 70 tests (executor, serialisation, pipeline outcomes, repair path, audit) | 8 |
+| src/text2sql/verification/ (verifier, facts, models, mutations) | Blind back-translation + similarity + deterministic fact checks + judge; mutation generator | 9 |
+| config/verification.yaml, config/verification_set.yaml | Thresholds (0.88 / 0.60) and the labelled calibration set (12 pairs) | 9 |
+| scripts/verify_set.py | LIVE measurement (detection / false-alarm / judge calls); results in logs/verify_set_results.json | 9 |
+| tests/test_verification.py | 70 tests | 9 |
 | scripts/ask.py | End-to-end demo; --pick N for clarification; --json for the API shape | 8 |
 | logs/query_audit.jsonl (gitignored) | One audit line per question | 8 |
-| .venv/ | Python 3.13.7 virtualenv (SQLAlchemy 2.1.10, psycopg 3.3.9, pydantic 2.14.4, PyYAML 6.0.4, fastembed 0.9.1, onnxruntime 1.32.0, numpy 2.5.5, openai 3.66.0, sqlglot 30.39.0, pandas 3.1.2) | 1–5 |
+| .venv/ | Python 3.13.7 virtualenv (SQLAlchemy 2.1.10, psycopg 3.3.9, pydantic 2.14.4, PyYAML 6.0.4, fastembed 0.9.1, onnxruntime 1.32.0, numpy 2.5.5, openai 3.66.0, sqlglot 30.39.0, pandas 3.1.2; no new deps in Step 9) | 1–5 |
 
 ## Quiz results
 Answered externally by the user (protocol change 2026-12-08). Questions are recorded in PROJECT_JOURNAL.md under each step.
@@ -123,12 +127,14 @@ Answered externally by the user (protocol change 2026-12-08). Questions are reco
 - Step 6: 3 questions issued 2026-12-09
 - Step 7: 3 questions issued 2026-12-09
 - Step 8: 3 questions issued 2026-12-10
+- Step 9: 3 questions issued 2026-12-10
 
 ## Run state (for the next session)
 - Postgres container `text2sql-db` may need `docker compose up -d --wait` (Docker Desktop must be running). Data persists in the `pgdata` volume; reseed with `.venv/bin/python db/seed.py`, then `.venv/bin/python db/apply_roles.py` (creates the sandbox role text2sql_reader; also after any schema change).
 - The DB owner `text2sql` is a SUPERUSER (Docker image default). Use it only for seeding/extraction; all generated SQL runs as text2sql_reader (DATABASE_URL_READONLY in .env).
-- Tests: `.venv/bin/python -m pytest -q` (340 pass offline; requires `python db/apply_roles.py` once after seeding; first run downloads the 64 MB embedding model). Live LLM test: `pytest -m live -s` (uses free quota; cached on rerun). LLM replies cached in .cache/llm/.
+- Tests: `.venv/bin/python -m pytest -q` (410 pass offline; requires `python db/apply_roles.py` once after seeding; first run downloads the 64 MB embedding model). Live LLM test: `pytest -m live -s` (uses free quota; cached on rerun). LLM replies cached in .cache/llm/.
 - Inspect a prompt: `.venv/bin/python scripts/show_prompt.py "<question>"`.
+- Measure the verifier (live, ~65 LLM calls first time, cached after): `.venv/bin/python -u scripts/verify_set.py`.
 - Ask end to end: `.venv/bin/python scripts/ask.py "<question>"` (live LLM; cached replies cost no quota).
 
 ## Open issues / revision notes
@@ -139,6 +145,8 @@ Answered externally by the user (protocol change 2026-12-08). Questions are reco
 - DONE in Step 7: statement_timeout (5 s) + temp_file_limit are the hard backstop for cost estimates. Extractor intentionally stays on the owner (needs sensitive-column null fractions); Step 1 plan reversed, see journal revision note.
 - DONE in Step 8: generator -> guardrail -> sandboxed_connection(reader) -> execute decision.sql_out only (QueryPipeline). Guardrail LIMIT rewrite is now cap+1 (1001) so truncation is detectable; GuardrailDecision has plan_tree and row_cap; check() takes request_id; SQLGenerator.repair() added.
 - Carry-over to Steps 10-11: use QueryResponse.frame (exact Decimals; ints with NULLs stay Int64) and result_sha256 for comparisons. Carry-over to Step 13: JSON = response.model_dump(mode="json") (frame and plan_tree excluded).
+- DONE in Step 9: verification is a signal on QueryResponse (status aligned/partial/diverged/unverified, ordinal score, similarity, conflicts, mismatches). Carry-over to Step 12: consume verification.status/score/similarity; treat `unverified` as a missing signal, not a pass.
+- Open (Step 9 findings): (1) add an 'order value' glossary entry (judge accepted AVG(subtotal_amount)); (2) build a way to prefer a different LLM for verification (muse-ember wrote, read and judged nearly everything); (3) thresholds are provisional, recheck on the Step 16 golden set; (4) a live question now costs ~4 free-tier calls (triage, generate, back-translate, judge).
 - Known quirk (Step 8): the executor's server-side cursor turns DML into syntax errors (sqlstate 42601 -> classified sql_error -> repairable). The guardrail blocks DML first; if it ever failed, one repair call would be spent, and the repair is re-checked.
 - Step 5 revision note: llm/openrouter.py gained call_deadline_s (hard 60 s per-call deadline) after a 30-min stall in a live run.
 - Step 4 revision notes: prompt.models.Interpretation gained aliases + example_sql; revenue entries in semantic_layer.yaml extended; pytest 'live' marker.

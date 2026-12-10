@@ -1,0 +1,74 @@
+# Labelled set for CALIBRATING the Step 9 verifier (scripts/verify_set.py). NOT the Step 16 golden
+# set and NOT the few-shot examples (decision D9: never reuse those). Each pair is a question and
+# SQL that correctly answers it on the current data (checked by tests: it runs and returns rows).
+# The wrong examples are not written by hand: tests/scripts generate them from these with
+# text2sql.verification.mutations.
+version: 1
+
+pairs:
+  - id: orders-march-2025
+    question: "How many orders were placed in March 2025?"
+    sql: |
+      SELECT COUNT(*) AS orders_placed FROM orders
+      WHERE order_date >= DATE '2025-03-01' AND order_date < DATE '2025-04-01'
+  - id: top-expensive-products
+    question: "List the 5 most expensive active products."
+    sql: |
+      SELECT name, unit_price FROM products WHERE is_deleted = false
+      ORDER BY unit_price DESC LIMIT 5
+  - id: top-carrier-2025
+    question: "Which carrier handled the most shipments in 2025?"
+    sql: |
+      SELECT carrier, COUNT(*) AS shipments FROM shipments
+      WHERE shipped_at >= DATE '2025-01-01' AND shipped_at < DATE '2026-01-01'
+      GROUP BY carrier ORDER BY shipments DESC LIMIT 1
+  - id: refunds-2024
+    question: "What is the total amount refunded in 2024?"
+    sql: |
+      SELECT SUM(amount) AS total_refunded FROM refunds
+      WHERE refunded_at >= DATE '2024-01-01' AND refunded_at < DATE '2025-01-01'
+  - id: cancelled-orders-2025
+    question: "How many orders were cancelled in 2025?"
+    sql: |
+      SELECT COUNT(*) AS cancelled_orders FROM orders
+      WHERE lower(status) = 'cancelled'
+        AND order_date >= DATE '2025-01-01' AND order_date < DATE '2026-01-01'
+  - id: avg-order-value-2025
+    question: "What was the average order value in 2025?"
+    sql: |
+      SELECT AVG(total_amount) AS avg_order_value FROM orders
+      WHERE order_date >= DATE '2025-01-01' AND order_date < DATE '2026-01-01'
+  - id: paypal-payments
+    question: "How many payments were made with PayPal?"
+    sql: |
+      SELECT COUNT(*) AS paypal_payments FROM payments WHERE method = 'paypal'
+  - id: signups-2024
+    question: "How many customers signed up in 2024?"
+    sql: |
+      SELECT COUNT(*) AS new_customers FROM customers
+      WHERE created_at >= DATE '2024-01-01' AND created_at < DATE '2025-01-01'
+  - id: lowest-rated-products
+    question: "Which 3 products have the lowest average rating, among products with at least 10 reviews?"
+    sql: |
+      SELECT p.name, AVG(r.rating) AS avg_rating
+      FROM reviews r JOIN products p ON p.id = r.product_id
+      GROUP BY p.name HAVING COUNT(*) >= 10
+      ORDER BY avg_rating ASC LIMIT 3
+  - id: refund-reasons
+    question: "What are the 5 most common refund reasons?"
+    sql: |
+      SELECT reason, COUNT(*) AS refunds FROM refunds
+      GROUP BY reason ORDER BY refunds DESC LIMIT 5
+  - id: units-sold-2024
+    question: "How many units were sold in 2024?"
+    sql: |
+      SELECT SUM(oi.quantity) AS units_sold
+      FROM order_items oi JOIN orders o ON o.id = oi.order_id
+      WHERE o.order_date >= DATE '2024-01-01' AND o.order_date < DATE '2025-01-01'
+  - id: vip-with-orders-2025
+    question: "How many VIP customers placed an order in 2025?"
+    sql: |
+      SELECT COUNT(DISTINCT c.id) AS vip_customers
+      FROM customers c JOIN orders o ON o.customer_id = c.id
+      WHERE c.cust_seg_cd = 'A1' AND c.is_deleted = false
+        AND o.order_date >= DATE '2025-01-01' AND o.order_date < DATE '2026-01-01'
