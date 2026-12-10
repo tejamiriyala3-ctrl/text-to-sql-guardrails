@@ -66,6 +66,19 @@ class SQLGenerator:
                 return GenerationResult(question=question, status="unanswerable",
                                         reason=triage.reason, triage=triage)
 
+        return self._run(question, triage)
+
+    def repair(self, question: str, previous: GenerationResult, problem: str) -> GenerationResult:
+        """Step 8: ONE repair call for an error that only the database could find (a runtime
+        error such as division by zero). No new triage call, and no further repair rounds: the
+        caller decides whether to retry at all. The repaired SQL is NOT trusted; the caller must
+        send it through the guardrail again."""
+        if not previous.sql:
+            raise ValueError("nothing to repair: the previous result has no SQL")
+        return self._run(question, previous.triage, repair_of=(previous.sql, problem))
+
+    # ------------------------------------------------------------------ internals
+    def _run(self, question: str, triage, repair_of: tuple[str, str] | None = None) -> GenerationResult:
         selection = self.schema_filter.select(question) if self.schema_filter else None
         prompt = self.builder.build(question, tables=selection.tables if selection else None)
         system = f"{prompt.system}\n\n{OUTPUT_INSTRUCTIONS}"
@@ -76,9 +89,13 @@ class SQLGenerator:
         calls = 0
         user = base_user
         repaired = False
+        max_repairs = self.max_repairs
+        if repair_of is not None:  # the first call IS the repair; allow no further rounds
+            user = base_user + "\n\n" + REPAIR_INSTRUCTIONS.format(sql=repair_of[0].strip(), problem=repair_of[1])
+            max_repairs = 0
         while True:
-            result = self.llm.complete(purpose="generate_sql" if calls == 0 else "repair_sql",
-                                       system=system, user=user, schema=GeneratedSQL)
+            purpose = "repair_sql" if (calls > 0 or repair_of is not None) else "generate_sql"
+            result = self.llm.complete(purpose=purpose, system=system, user=user, schema=GeneratedSQL)
             calls += 1
             gen = result.value
             common = dict(question=question, explanation=gen.explanation,
@@ -98,9 +115,9 @@ class SQLGenerator:
                 return GenerationResult(
                     status="ok", sql=analysis.sql, checks=checks, tables_in_sql=used,
                     columns_in_sql=sorted(analysis.columns), self_report_mismatch=mismatch,
-                    repaired=repaired, **common,
+                    repaired=repaired or repair_of is not None, **common,
                 )
-            if calls > self.max_repairs:
+            if calls > max_repairs:
                 return GenerationResult(status="invalid", sql=gen.sql.strip(), checks=checks,
                                         reason="; ".join(c.detail for c in failed),
                                         repaired=False, **common)
@@ -109,7 +126,6 @@ class SQLGenerator:
             user = base_user + "\n\n" + REPAIR_INSTRUCTIONS.format(
                 sql=gen.sql.strip(), problem="; ".join(c.detail for c in failed))
 
-    # ------------------------------------------------------------------ internals
     def _check(self, sql: str):
         """Static checks first (free, precise messages), then the database compile check."""
         analysis = analyze_sql(sql, self.schema)

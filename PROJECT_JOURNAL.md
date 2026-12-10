@@ -177,7 +177,7 @@ Tick a step only when its section (explain + build + quiz questions issued) is c
 - [x] Step 5 (Phase 2): Generate SQL with structured output
 - [x] Step 6 (Phase 2): Implement the guardrail middleware
 - [x] Step 7 (Phase 2): Add query sandboxing
-- [ ] Step 8 (Phase 2): Build the execution layer
+- [x] Step 8 (Phase 2): Build the execution layer
 
 **Phase 3: Hallucination Detection System**
 - [ ] Step 9 (Phase 3): SQL-to-question verification
@@ -1978,6 +1978,132 @@ Executing queries and packaging results (Step 8); row-level security; separate r
 - The sandbox is the database refusing to do harm, regardless of what the application lets through.
 - Least privilege: one restricted role for all generated SQL, the owner only for admin tasks.
 - Independent layers were demonstrated, not assumed: guardrail alone 60/60, database alone 51/60 (the other 9 harmless), data unchanged.
+
+---
+
+*(Further step sections are appended below.)*
+
+
+## Step 8 (Phase 2): Build the execution layer
+
+### Explanation (written 2026-12-10, before any code; short format: Why / How it works / Important steps / Key words / Tools)
+
+#### Why this step
+
+- **Nothing ran a query yet.** Steps 5–7 built a generator, a guardrail and a sandbox, but no code path joined them. The execution layer is the only place where generated text reaches a database, so it must run the checked SQL (`decision.sql_out`), never the raw model output, and it must use the reader role, never the owner.
+- **Results are the input to everything after it.** Step 10 (sanity checks) needs column values and null fractions, Step 11 (multi-query agreement) needs two result sets to compare, Step 13 (the API) needs a JSON-safe response, Step 15 (feedback) needs a record of what was shown.
+- **Auditability is a spec requirement:** after a wrong answer you must be able to say what was asked, what SQL ran, what was blocked, how long it took and what came back.
+- **It closes Phase 2:** after this step the first working pipeline exists end to end.
+
+#### How this step works
+
+1. One entry point takes a question and returns a response object; it runs triage, generation, guardrail, execution and packaging in a fixed order.
+2. Every stage can end the pipeline early with a typed outcome instead of an exception.
+3. Execution takes the guardrail's output, not the model's, through `sandboxed_connection(reader)` (read-only transaction, per-transaction timeouts, always rolled back).
+4. Results are captured into a DataFrame; rows are fetched with one extra row beyond the cap so truncation is detectable without a second COUNT query.
+5. The response packages rows, columns and types, row count, a truncated flag, execution time, the EXPLAIN plan, guardrail verdicts and warnings.
+6. One audit line per question, linked to the guardrail's audit lines by a request id.
+
+#### Important steps in this step
+
+- Execute only `sql_out`; test that the database receives the rewritten text.
+- Reuse the guardrail's EXPLAIN instead of running it twice.
+- Enforce the row cap in two places (guardrail rewrite, executor fetch limit).
+- Make results JSON-safe (Decimal, dates, UUID, NaN) with tests.
+- Time the stages separately; classify database errors; decide the retry policy (one repair for the SQL's own runtime errors).
+- Spec choice flagged for approval: pandas (the user did not answer; defaults applied: yes to pandas, yes to one repair retry).
+
+#### Key words to remember
+
+Execution layer; pipeline / orchestrator; typed outcome; `sql_out`; fail closed; row cap and truncation flag; fetch one extra row; request id; audit log; JSON-safe serialisation; stage timing; defence in depth.
+
+#### Tools used
+
+SQLAlchemy 2.1 + psycopg 3 (existing sandbox connection); pandas (new); Pydantic 2 (response models); `time.perf_counter` and `uuid`; a JSON Lines audit file; pytest with the FakeLLM and the `reader` fixture.
+
+### Build (completed 2026-12-10)
+
+**Result:** `QueryPipeline.run(question)` returns a `QueryResponse` for every input and never raises for run-time failures. **340 offline tests pass** (262 before: 70 new execution tests, 8 new guardrail tests). Two real questions were run end to end against the live free model (both answered; generation took ~200–400 ms, so they came from the response cache and used no quota).
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/execution/executor.py` | `execute_query`: runs ONE approved SQL string in the sandbox, server-side cursor, fetches `cap + 1` rows, returns a typed result or raises `QueryFailed` with a classified error |
+| `src/text2sql/execution/serialize.py` | `to_json_safe` (Decimal, dates, UUID, bytes, NaN, nested) and `column_type` |
+| `src/text2sql/execution/plan.py` | `render_plan`: the EXPLAIN JSON as indented text |
+| `src/text2sql/execution/models.py` | `QueryResponse`, `Column`, `ErrorInfo`, `Timings`, `Attempt`, the `Outcome` literal |
+| `src/text2sql/execution/pipeline.py` | `QueryPipeline` (`run`, `clarify`), `build_pipeline`, the audit line |
+| `scripts/ask.py` | End-to-end demo: question in, answer, SQL, plan and timings out (`--json` for the API shape) |
+| `tests/test_execution.py` | 70 tests |
+| `logs/query_audit.jsonl` (gitignored) | One line per question |
+
+#### How it works
+
+```
+question
+  -> triage + generate (Steps 4-5)        -> needs_clarification / unanswerable / cannot_answer / generation_failed
+  -> guardrail.check (Step 6)             -> blocked   (reasons returned, nothing executed)
+  -> execute_query(reader, sql_out)       -> ok  /  timeout  /  execution_error
+        runtime error that is the SQL's own fault (sqlstate 42xxx / 22xxx)?
+        -> ONE generator.repair(...)  -> back to the guardrail (the repair is a NEW untrusted string)
+  -> QueryResponse + one audit line (always)
+```
+
+- **Outcomes:** `ok`, `needs_clarification`, `unanswerable`, `cannot_answer`, `generation_failed`, `blocked`, `timeout`, `execution_error`, `llm_unavailable`, `internal_error`. Any exception inside `run` becomes one of the last two; a failure to write the audit line becomes a warning on the response.
+- **Error classes by SQLSTATE:** `timeout` (57014, 55P03), `permission_denied` (42501), `read_only_violation` (25006), `resource_limit` (53xxx), `sql_error` (42xxx syntax/undefined, 22xxx bad data), `database_error` (anything else). Only `sql_error` is repaired. A `permission_denied` or `read_only_violation` after the guardrail allowed the query is flagged `security_signal`: the two layers disagree.
+- **Row cap without COUNT(*):** the guardrail now rewrites a missing or oversized LIMIT to `cap + 1`. If `cap + 1` rows arrive, the result is trimmed to `cap` and `truncated` is set. A LIMIT the author wrote (at most the maximum) is left alone and never counts as truncation.
+- **Two result forms:** `rows` (JSON-safe, built from the raw rows) and `frame` (a DataFrame with the exact Python values, for Steps 10–11; excluded from the JSON dump). `convert_dtypes()` stops an integer column with NULLs from becoming floats (2 → 2.0).
+- **Wiring safety:** the constructor verifies every engine it receives (reader, guardrail's, generator's) with `verify_sandbox`; a privileged engine raises `SandboxMisconfigured` at startup.
+- **The audit line holds** the request id, outcome, both SQL strings, every attempt, row count, a hash of the result, the plan summary, error, timings. It does not hold row data.
+
+#### Why each design choice
+
+- **Typed outcomes, not exceptions:** the API (Step 13) and the UI need to render "blocked" and "timeout" differently from "bug".
+- **Repair only runtime SQL errors, once, and through the guardrail again:** a blocked query is a policy decision, and feeding block reasons back would teach the model how to probe the rules; a timeout would just repeat; a repair reply is model output like any other.
+- **Hash of the result instead of the result:** enough to prove two runs agreed (Steps 11, 17) without storing data in a log.
+- **Warnings exclude an added LIMIT:** it happens on most queries and is in the audit line; the user-facing warning appears only when more rows matched than the cap.
+
+#### What I found while building (honest notes)
+
+1. **My own design could not detect truncation.** The explanation promised "fetch one extra row", but the guardrail already clamps the SQL to `LIMIT 1000`, so a 1001st row can never arrive and `truncated` would always be false. An advisor review caught this before any code. Fix: the sentinel `cap + 1` in the guardrail (Step 6 revision below).
+2. **A server-side cursor also refuses non-queries.** The driver wraps the text in `DECLARE ... CURSOR FOR`, so `UPDATE`, `DELETE` and `CREATE` fail as syntax errors in the executor even with the guardrail off: a third, accidental layer. The cost: such an attempt is classified `sql_error`, which is repairable, so if the guardrail ever let DML through, the pipeline would spend one repair call on it (the repair is checked again). Tested, and noted rather than hidden.
+3. **PostgreSQL folds constants while planning,** so `SELECT 1/0` fails at EXPLAIN, which is a generator compile failure, not an execution error. The runtime-error tests use data-dependent SQL (`id / (id - id)`).
+4. **The first row of the plan is the added LIMIT,** not the aggregate. The test and the display show `Limit -> Aggregate -> Seq Scan`.
+5. **The executed text differs from the model's text** in harmless ways: regeneration turns `DATE '2025-03-01'` into `CAST('2025-03-01' AS DATE)` and adds the LIMIT. The response carries both (`sql_generated`, `sql_executed`) and the CLI prints both when they differ.
+6. **`orders.order_date` is a timestamp,** not a date; my first test expected `date` and failed. The fix was the test.
+7. **Mutation checks: 12 of 12 caught.** Executing the model's SQL instead of `sql_out`; not re-checking repaired SQL; fetching `cap` instead of `cap + 1`; never reporting truncation; letting NaN through; making timeouts repairable; dropping the sentinel; dropping `convert_dtypes`; skipping the sandbox verification; not writing the audit; never flagging a security signal; dropping the request id. My first version of the "skip the guardrail on repaired SQL" mutation was a convoluted expression that failed for a side reason; I redid it as a clean two-line change and it is caught by the hostile-repair test.
+
+#### Revision notes (earlier code changed in Step 8)
+
+- **Step 6 (guardrail):** a rewritten LIMIT is now `cap + 1` (1001), not 1000 (`row_limit` in `rules.py`); `GuardrailDecision` gained `plan_tree` (the full EXPLAIN document) and `row_cap` (both defaulted, so old callers work); `check()` takes an optional `request_id`, written to the audit line; `_cost` also returns the plan tree. The Step 6 tests that asserted `LIMIT 1000` now assert `LIMIT 1001`; 8 tests added. Step 6's 60 adversarial / 28 benign results are unchanged.
+- **Step 5 (generator):** `generate()` body moved into `_run()` (behaviour unchanged, all Step 5 tests pass); new public `repair(question, previous, problem)` for one external-error repair with no new triage call.
+- **Dependencies:** `pandas>=2.2` (3.1.2 installed).
+
+#### What was deliberately left out
+
+The HTTP API (Step 13); confidence scores (Step 12); sanity checks (Step 10); a second SQL candidate (Step 11); result caching; per-user permissions; repairing blocked queries; logging row data.
+
+#### Key Takeaways (build)
+
+- Write down how a number will be *detected*, not just produced: a cap you cannot observe is silent data loss.
+- The model's second answer (the repair) is as untrusted as its first; every string from the model goes through the guardrail.
+- Classify failures by the database's own error code, then decide per class: retry, report, or raise an alarm.
+- Build JSON from raw values, not from a DataFrame: pandas changes types (ints with NULLs become floats).
+- Log hashes and counts, not data.
+
+### Quiz (issued 2026-12-10)
+
+1. **(Scenario)** A question's first SQL passes every check and the guardrail, then fails at run time with "division by zero" on a row deep in the table. Describe exactly what happens next: how many LLM calls, which layers see the new SQL, what the response and the audit log contain. Then say what changes if the repair reply is a cross join, and what changes if the second query also fails.
+2. **(Scenario)** A user asks "list all orders" (20,000 rows). What SQL does the database receive, how many rows reach Python, what do `row_count`, `truncated` and the warnings say, and why does the same question phrased "show the first 1000 orders" report `truncated = false`? Why was a separate `COUNT(*)` rejected, and what would you change if the maximum cap were raised to 100,000?
+3. **(Conceptual)** Why does the response build its JSON from the raw rows rather than from the DataFrame, and why does it keep the DataFrame at all? Why are `permission_denied` and `timeout` both never retried, yet only the first is a "security signal"?
+
+*Answers: done externally by the user.*
+
+#### Key Takeaways (Step 8 overall)
+
+- The pipeline is the first place the layers meet; it is tested with each layer deliberately failing (a guardrail that allows everything, a hostile repair, an outage) rather than only on the happy path.
+- Typed outcomes and one audit line per request make every failure explainable after the fact.
 
 ---
 

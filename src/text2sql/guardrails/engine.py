@@ -25,7 +25,7 @@ from sqlglot.errors import ParseError
 
 from text2sql.generation.sql_analysis import DIALECT
 from text2sql.guardrails.config import GuardrailConfig, load_guardrail_config
-from text2sql.guardrails.rules import STATIC_RULES, RuleContext, RuleOutcome, row_limit
+from text2sql.guardrails.rules import STATIC_RULES, RuleContext, RuleOutcome, rewritten_row_cap, row_limit
 from text2sql.schema import readonly_connection
 from text2sql.schema.models import SchemaInfo
 
@@ -39,6 +39,9 @@ class GuardrailDecision:
     sql_out: str | None  # the ONLY SQL that may be executed; None when blocked
     outcomes: list[RuleOutcome] = field(default_factory=list)
     plan: dict[str, float] | None = None  # cost estimates, when the cost rule ran
+    # Step 8 additions (defaults keep the old positional constructors working):
+    plan_tree: list | None = None  # the full EXPLAIN (FORMAT JSON) document, for the response
+    row_cap: int | None = None  # set when the guardrail rewrote the LIMIT to row_cap + 1
 
     def _by(self, action: str) -> list[str]:
         return [f"{o.rule}: {o.message}" for o in self.outcomes if o.action == action]
@@ -88,11 +91,11 @@ class Guardrail:
 
     # ------------------------------------------------------------------ public
     def check(self, sql: str, *, source: str = "llm", question: str | None = None,
-              model: str | None = None) -> GuardrailDecision:
+              model: str | None = None, request_id: str | None = None) -> GuardrailDecision:
         decision = self._decide(sql)
         self.audit.write({
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "source": source, "question": question, "model": model,
+            "request_id": request_id, "source": source, "question": question, "model": model,
             "sql_sha256": hashlib.sha256(sql.encode()).hexdigest(),
             "sql_in": sql, "sql_out": decision.sql_out, "allowed": decision.allowed,
             "outcomes": [o.__dict__ for o in decision.outcomes if o.action != "pass"],
@@ -137,29 +140,33 @@ class Guardrail:
 
         # Rewrite on a copy, regenerate the exact SQL that will run (comments dropped), then
         # estimate cost. Fail closed here too: any exception is a block, never a crash.
-        plan = None
+        plan = plan_tree = row_cap = None
         try:
             checked = root.copy()
-            outcomes += row_limit(checked, self.ctx)
+            limit_outcomes = row_limit(checked, self.ctx)
+            outcomes += limit_outcomes
+            if any(o.action == "rewrite" for o in limit_outcomes):
+                row_cap = rewritten_row_cap(checked)
             sql_out = checked.sql(dialect=DIALECT, comments=False)
             if self.config.cost.enabled:
-                cost_outcomes, plan = self._cost(sql_out)
+                cost_outcomes, plan, plan_tree = self._cost(sql_out)
                 outcomes += cost_outcomes
         except Exception as exc:  # noqa: BLE001
             outcomes.append(RuleOutcome("post_check", "block",
                                         f"crashed after static rules: {type(exc).__name__}: {exc}"))
             return GuardrailDecision(False, sql, None, outcomes, plan)
         allowed = not any(o.action == "block" for o in outcomes)
-        return GuardrailDecision(allowed, sql, sql_out if allowed else None, outcomes, plan)
+        return GuardrailDecision(allowed, sql, sql_out if allowed else None, outcomes, plan,
+                                 plan_tree if allowed else None, row_cap if allowed else None)
 
-    def _cost(self, sql_out: str) -> tuple[list[RuleOutcome], dict[str, float] | None]:
+    def _cost(self, sql_out: str) -> tuple[list[RuleOutcome], dict[str, float] | None, list | None]:
         cfg = self.config.cost
         try:
             with readonly_connection(self.engine) as conn:
                 raw = conn.execute(text("EXPLAIN (FORMAT JSON) " + sql_out.replace(":", r"\:"))).scalar()
         except Exception as exc:  # noqa: BLE001 - cannot estimate -> cannot prove it's safe
             first = str(getattr(exc, "orig", exc)).strip().splitlines()[0][:150]
-            return [RuleOutcome("cost", "block", f"EXPLAIN failed: {first}")], None
+            return [RuleOutcome("cost", "block", f"EXPLAIN failed: {first}")], None, None
         doc = raw if isinstance(raw, list) else json.loads(raw)
         root = doc[0]["Plan"]
         max_rows = 0.0
@@ -176,4 +183,4 @@ class Guardrail:
         if max_rows > cfg.max_node_rows:
             out.append(RuleOutcome("cost", "block",
                                    f"estimated {max_rows:,.0f} rows in one plan step > {cfg.max_node_rows:,.0f}"))
-        return out or [RuleOutcome("cost", "pass")], plan
+        return out or [RuleOutcome("cost", "pass")], plan, doc

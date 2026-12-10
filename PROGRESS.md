@@ -3,7 +3,7 @@
 **Read this file first at the start of every session, before doing anything else.**
 Companion file: `PROJECT_JOURNAL.md` (append-only, full detail). Spec: `Project_2_Text_to_SQL.docx`.
 
-Last updated: 2026-12-09 (Steps 1–7 complete; 262 offline tests; sandbox role text2sql_reader live; bypass test: DB alone refuses 51/60 adversarial, rest harmless, data unchanged; Steps 3–7 NOT pushed; next: explain step 8)
+Last updated: 2026-12-10 (Steps 1–8 complete; 340 offline tests; end-to-end pipeline works: question -> generate -> guardrail -> sandbox -> QueryResponse; Steps 3–7 pushed to GitHub, Step 8 NOT pushed; next: explain step 9)
 
 ## Working protocol
 - `explain step N` → no code, then stop. FORMAT FROM STEP 4 ONWARD (user, 2026-12-08): only (1) Why this step, (2) How this step works, (3) Important steps in this step, (4) Key words to remember, (5) Tools used. Nothing else (no Bigger Picture / Production Reality sections). Journal uses the same format.
@@ -43,7 +43,7 @@ Legend: E = explained, B = built, Q = quiz questions issued.
 | 5 | 2 | Generate SQL with structured output | x | x | issued (answered externally) |
 | 6 | 2 | Guardrail middleware | x | x | issued (answered externally) |
 | 7 | 2 | Query sandboxing | x | x | issued (answered externally) |
-| 8 | 2 | Execution layer | | | |
+| 8 | 2 | Execution layer | x | x | issued (answered externally) |
 | 9 | 3 | SQL-to-question verification | | | |
 | 10 | 3 | Result sanity checking | | | |
 | 11 | 3 | Multi-query validation | | | |
@@ -107,7 +107,11 @@ Legend: E = explained, B = built, Q = quiz questions issued.
 | src/text2sql/sandbox/ (roles, connection) | Role SQL generator, sandboxed_connection, verify_sandbox | 7 |
 | db/apply_roles.py, db/roles.sql | Create/refresh text2sql_reader (password to .env); password-free reviewable SQL | 7 |
 | tests/test_sandbox.py | 12 tests incl. guardrail-bypass run with data fingerprint | 7 |
-| .venv/ | Python 3.13.7 virtualenv (SQLAlchemy 2.1.10, psycopg 3.3.9, pydantic 2.14.4, PyYAML 6.0.4, fastembed 0.9.1, onnxruntime 1.32.0, numpy 2.5.5, openai 3.66.0, sqlglot 30.39.0) | 1–5 |
+| src/text2sql/execution/ (executor, serialize, plan, models, pipeline) | execute_query (capped, classified errors), JSON-safe serialiser, plan renderer, QueryResponse, QueryPipeline + audit line | 8 |
+| tests/test_execution.py | 70 tests (executor, serialisation, pipeline outcomes, repair path, audit) | 8 |
+| scripts/ask.py | End-to-end demo; --pick N for clarification; --json for the API shape | 8 |
+| logs/query_audit.jsonl (gitignored) | One audit line per question | 8 |
+| .venv/ | Python 3.13.7 virtualenv (SQLAlchemy 2.1.10, psycopg 3.3.9, pydantic 2.14.4, PyYAML 6.0.4, fastembed 0.9.1, onnxruntime 1.32.0, numpy 2.5.5, openai 3.66.0, sqlglot 30.39.0, pandas 3.1.2) | 1–5 |
 
 ## Quiz results
 Answered externally by the user (protocol change 2026-12-08). Questions are recorded in PROJECT_JOURNAL.md under each step.
@@ -118,12 +122,14 @@ Answered externally by the user (protocol change 2026-12-08). Questions are reco
 - Step 5: 3 questions issued 2026-12-09
 - Step 6: 3 questions issued 2026-12-09
 - Step 7: 3 questions issued 2026-12-09
+- Step 8: 3 questions issued 2026-12-10
 
 ## Run state (for the next session)
 - Postgres container `text2sql-db` may need `docker compose up -d --wait` (Docker Desktop must be running). Data persists in the `pgdata` volume; reseed with `.venv/bin/python db/seed.py`, then `.venv/bin/python db/apply_roles.py` (creates the sandbox role text2sql_reader; also after any schema change).
 - The DB owner `text2sql` is a SUPERUSER (Docker image default). Use it only for seeding/extraction; all generated SQL runs as text2sql_reader (DATABASE_URL_READONLY in .env).
-- Tests: `.venv/bin/python -m pytest -q` (262 pass offline; requires `python db/apply_roles.py` once after seeding; first run downloads the 64 MB embedding model). Live LLM test: `pytest -m live -s` (uses free quota; cached on rerun). LLM replies cached in .cache/llm/.
+- Tests: `.venv/bin/python -m pytest -q` (340 pass offline; requires `python db/apply_roles.py` once after seeding; first run downloads the 64 MB embedding model). Live LLM test: `pytest -m live -s` (uses free quota; cached on rerun). LLM replies cached in .cache/llm/.
 - Inspect a prompt: `.venv/bin/python scripts/show_prompt.py "<question>"`.
+- Ask end to end: `.venv/bin/python scripts/ask.py "<question>"` (live LLM; cached replies cost no quota).
 
 ## Open issues / revision notes
 - OPEN business decision (from Step 4 live run): which order statuses count toward revenue (exclude cancelled/pending? delivered only?). Not defined in semantic_layer.yaml; the LLM asks about it. Settle before Step 16 golden set.
@@ -131,10 +137,12 @@ Answered externally by the user (protocol change 2026-12-08). Questions are reco
 - Carry-over to Steps 6–7: psycopg runs multi-statement strings as one batch (EXPLAIN 'a; b' executed b). Reject inner ';' before the driver.
 - DONE in Step 6: data-modifying CTEs and multi-statement SQL are blocked by the guardrails (adversarial cases cte-delete, cte-update, stacked-*).
 - DONE in Step 7: statement_timeout (5 s) + temp_file_limit are the hard backstop for cost estimates. Extractor intentionally stays on the owner (needs sensitive-column null fractions); Step 1 plan reversed, see journal revision note.
-- Carry-over to Step 8: wire generator -> guardrail (reader engine) -> sandboxed_connection(reader) -> execute decision.sql_out only.
+- DONE in Step 8: generator -> guardrail -> sandboxed_connection(reader) -> execute decision.sql_out only (QueryPipeline). Guardrail LIMIT rewrite is now cap+1 (1001) so truncation is detectable; GuardrailDecision has plan_tree and row_cap; check() takes request_id; SQLGenerator.repair() added.
+- Carry-over to Steps 10-11: use QueryResponse.frame (exact Decimals; ints with NULLs stay Int64) and result_sha256 for comparisons. Carry-over to Step 13: JSON = response.model_dump(mode="json") (frame and plan_tree excluded).
+- Known quirk (Step 8): the executor's server-side cursor turns DML into syntax errors (sqlstate 42601 -> classified sql_error -> repairable). The guardrail blocks DML first; if it ever failed, one repair call would be spent, and the repair is re-checked.
 - Step 5 revision note: llm/openrouter.py gained call_deadline_s (hard 60 s per-call deadline) after a 30-min stall in a live run.
 - Step 4 revision notes: prompt.models.Interpretation gained aliases + example_sql; revenue entries in semantic_layer.yaml extended; pytest 'live' marker.
-- Step 7 revision to do: switch the extractor onto the SELECT-only role and log a Revision note in the journal.
+- Step 7 plan reversed (DONE, journal revision note): the extractor stays on the owner; it needs sensitive-column null fractions.
 - Known gap: sensitivity detection is name/denylist based, so an oddly named free-text column (e.g. `memo_1`) would be sampled. Discussed in Step 1 quiz Q2.
 - D2 update 2026-12-08: user put two keys in .env (`OPENROUTER_API_KEY_1`, `OPENROUTER_API_KEY_2`, said to be from two accounts) and asked to use both. Agreed plan: use ONLY `OPENROUTER_API_KEY_1`; never switch to the second account's key on rate limits (OpenRouter terms §7(3)). Fallback = ALL currently available `:free` models that support structured output (fetched from GET /api/v1/models at startup), OpenRouter `models` array + our own loop over the rest. Code should read OPENROUTER_API_KEY, falling back to OPENROUTER_API_KEY_1.
 - D2 = OpenRouter free models (see table). Before Step 4 build: user pastes OPENROUTER_API_KEY into .env. Constraints: free models 20 req/min; 50 req/day if < $10 credits ever purchased, 1000 req/day at >= $10 (UTC days); 429 on limit; 402 possible on negative balance. Structured output is model/endpoint-dependent: use `provider.require_parameters: true`. Fallbacks to a paid model are billed, so list only `:free` models. Eval honesty: log `response.model` (the model that actually answered) for every call and report eval results per model; free models come and go, so pin and record the model list per eval run. Privacy: free-model providers may train on prompts (account setting); fine for our synthetic data.

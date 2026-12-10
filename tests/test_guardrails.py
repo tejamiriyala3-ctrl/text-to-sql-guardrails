@@ -63,22 +63,22 @@ def test_adversarial_set_is_big_enough_to_report():
 
 # ------------------------------------------------------------------ row limit rewrite
 @pytest.mark.parametrize("sql, expect", [
-    ("SELECT id FROM orders", "LIMIT 1000"),
-    ("SELECT id FROM orders LIMIT 5000", "LIMIT 1000"),
-    ("SELECT id FROM orders LIMIT ALL", "LIMIT 1000"),
-    ("SELECT id FROM orders FETCH FIRST 5000 ROWS ONLY", "LIMIT 1000"),
-    ("SELECT id FROM orders UNION SELECT id FROM refunds", "LIMIT 1000"),
+    ("SELECT id FROM orders", "LIMIT 1001"),
+    ("SELECT id FROM orders LIMIT 5000", "LIMIT 1001"),
+    ("SELECT id FROM orders LIMIT ALL", "LIMIT 1001"),
+    ("SELECT id FROM orders FETCH FIRST 5000 ROWS ONLY", "LIMIT 1001"),
+    ("SELECT id FROM orders UNION SELECT id FROM refunds", "LIMIT 1001"),
     ("SELECT id FROM orders LIMIT 7", "LIMIT 7"),
 ])
 def test_row_limit_is_added_or_clamped(guard, engine, sql, expect):
     d = guard.check(sql)
     assert d.allowed and d.sql_out.rstrip().endswith(expect)
-    assert len(run(engine, d.sql_out)) <= 1000
+    assert len(run(engine, d.sql_out)) <= 1001
 
 
 def test_offset_is_preserved_when_clamping(guard):
     d = guard.check("SELECT id FROM orders ORDER BY id LIMIT 5000 OFFSET 20")
-    assert "OFFSET 20" in d.sql_out and "LIMIT 1000" in d.sql_out
+    assert "OFFSET 20" in d.sql_out and "LIMIT 1001" in d.sql_out
 
 
 # ------------------------------------------------------------------ what runs = what was checked
@@ -105,7 +105,7 @@ def test_every_decision_is_audited(guard, audit):
     rows = audit.read()
     assert [r["allowed"] for r in rows] == [True, False]
     assert rows[0]["question"] == "how many orders?" and rows[0]["model"] == "m1"
-    assert rows[0]["sql_out"].endswith("LIMIT 1000") and rows[0]["plan"]["total_cost"] > 0
+    assert rows[0]["sql_out"].endswith("LIMIT 1001") and rows[0]["plan"]["total_cost"] > 0
     assert rows[1]["source"] == "user" and rows[1]["outcomes"][0]["rule"] == "structure"
     assert len(rows[0]["sql_sha256"]) == 64
 
@@ -173,7 +173,7 @@ def test_oversized_and_nul_input_is_blocked(guard):
 def test_odd_limit_literals_never_crash_and_are_clamped(guard, sql):
     d = guard.check(sql)  # must return a decision, never raise
     if d.allowed:
-        assert d.sql_out.rstrip().endswith("LIMIT 1000")
+        assert d.sql_out.rstrip().endswith("LIMIT 1001")
 
 
 def test_a_crash_after_the_static_rules_blocks_and_is_audited(guard, audit, monkeypatch):
@@ -195,3 +195,34 @@ def test_substring_pattern_catches_unlisted_variants(guard):
     """Not on the exact-name list: only the `contains: [_to_xml]` pattern can catch it."""
     d = guard.check("SELECT some_future_to_xml_variant('SELECT 1')")
     assert not d.allowed and "function_denylist" in d.blocked_reasons[0]
+
+
+# ------------------------------------------------------------------ Step 8 additions
+@pytest.mark.parametrize("sql, cap", [
+    ("SELECT id FROM orders", 1000),                   # added
+    ("SELECT id FROM orders LIMIT 5000", 1000),        # clamped
+    ("SELECT id FROM orders LIMIT ALL", 1000),
+    ("SELECT id FROM orders LIMIT 7", None),           # the author's own limit: nothing enforced
+    ("SELECT id FROM orders LIMIT 1000", None),        # exactly the max: still the author's
+])
+def test_row_cap_is_reported_only_when_the_guardrail_rewrote_the_limit(guard, sql, cap):
+    d = guard.check(sql)
+    assert d.allowed and d.row_cap == cap
+
+
+def test_blocked_decision_has_no_cap_and_no_plan(guard):
+    d = guard.check("DROP TABLE orders")
+    assert not d.allowed and d.row_cap is None and d.plan_tree is None
+
+
+def test_allowed_decision_carries_the_full_explain_tree(guard):
+    d = guard.check("SELECT id FROM orders")
+    assert isinstance(d.plan_tree, list) and "Plan" in d.plan_tree[0]
+    assert d.plan["total_cost"] == d.plan_tree[0]["Plan"]["Total Cost"]
+
+
+def test_request_id_reaches_the_audit_line(engine, schema, tmp_path):
+    audit = AuditLog(tmp_path / "a.jsonl")
+    g = Guardrail(schema, engine, audit=audit)
+    g.check("SELECT 1", request_id="req-123")
+    assert audit.read()[0]["request_id"] == "req-123"

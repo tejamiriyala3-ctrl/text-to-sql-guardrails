@@ -226,22 +226,35 @@ def _non_negative_int(value: exp.Expression | None) -> int | None:
 
 def row_limit(root: exp.Expression, ctx: RuleContext) -> list[RuleOutcome]:
     """REWRITE rule: mutates `root` (the engine passes a copy). Adds a LIMIT when missing;
-    clamps a larger LIMIT, LIMIT ALL, a non-literal LIMIT, or FETCH FIRST n."""
+    clamps a larger LIMIT, LIMIT ALL, a non-literal LIMIT, or FETCH FIRST n.
+
+    Step 8 revision: a rewritten LIMIT is cap + 1 (a sentinel), so the executor can tell
+    "exactly cap rows matched" from "more than cap matched" without a second COUNT(*)
+    query. A LIMIT the author wrote (<= max) is left alone: that is the question's own limit."""
     cfg = ctx.config.row_limit
     if not cfg.enabled:
         return _ok("row_limit")
     current = root.args.get("limit")
-    new = exp.Limit(expression=exp.Literal.number(cfg.max_limit))
     if current is None:
-        root.set("limit", exp.Limit(expression=exp.Literal.number(cfg.default_limit)))
-        return [RuleOutcome("row_limit", "rewrite", f"added LIMIT {cfg.default_limit}")]
+        root.set("limit", exp.Limit(expression=exp.Literal.number(cfg.default_limit + 1)))
+        return [RuleOutcome("row_limit", "rewrite",
+                            f"added LIMIT {cfg.default_limit} (+1 to detect truncation)")]
     value = current.args.get("count") if isinstance(current, exp.Fetch) else current.expression
     n = _non_negative_int(value)
     if n is not None and n <= cfg.max_limit:
         return _ok("row_limit")
-    root.set("limit", new)
+    root.set("limit", exp.Limit(expression=exp.Literal.number(cfg.max_limit + 1)))
     shown = value.sql() if value is not None else "?"
-    return [RuleOutcome("row_limit", "rewrite", f"clamped limit {shown} to {cfg.max_limit}")]
+    return [RuleOutcome("row_limit", "rewrite",
+                        f"clamped limit {shown} to {cfg.max_limit} (+1 to detect truncation)")]
+
+
+def rewritten_row_cap(root: exp.Expression) -> int | None:
+    """The cap enforced by a row_limit REWRITE (sentinel - 1), read back from the rewritten tree."""
+    limit = root.args.get("limit")
+    value = limit.expression if isinstance(limit, exp.Limit) else None
+    n = _non_negative_int(value)
+    return None if n is None or n < 1 else n - 1
 
 
 STATIC_RULES = [structure, table_allowlist, function_denylist, sensitive_columns, subquery_depth, joins]
