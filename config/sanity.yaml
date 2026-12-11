@@ -1,0 +1,16 @@
+# Step 10: result sanity checks. Deterministic (no LLM). A flag means "impossible" or "suspicious",
+# never "proven wrong"; nothing here blocks a result. Every number below is a knob, not a fact.
+version: 1
+
+# Row estimates in the Step 1 profile are planner estimates and go stale as data grows.
+count_vs_table:
+  tolerance: 1.10          # a COUNT may exceed the largest table's row estimate by this factor
+
+null_heavy:
+  min_rows: 20             # fewer result rows than this: a null fraction means nothing
+  min_fraction: 0.50       # result column at least this NULL ...
+  min_excess: 0.30         # ... and this much more NULL than the column's own profile says
+
+percentage_tolerance: 0.5  # rounding slack when checking 0-100 percentages
+
+disabled_checks: []        # names from text2sql.sanity.checks.CHECK_NAMES to switch off

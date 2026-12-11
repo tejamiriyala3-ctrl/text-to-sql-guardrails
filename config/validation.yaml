@@ -1,0 +1,22 @@
+# Step 11: multi-query validation. A second, independently written query is run and its result
+# compared with the first. It costs extra LLM calls (free tier: 50 a day), so it runs only when
+# it is likely to matter. Agreement is MODERATE evidence (both can share one misreading of the
+# question); disagreement is the stronger signal.
+version: 1
+
+enabled: true
+
+trigger:
+  # Run the second query when the first SQL has any of these. Single-table lookups and counts
+  # (the cheap, usually-right case) are skipped.
+  complexity: [join, subquery, cte, set_operation, window, multiple_aggregates, having]
+  # ... or when another signal is already suspicious: verification partial/diverged, or sanity findings.
+  on_flagged_signals: true
+
+alternative:
+  avoid_same_model: true    # prefer a different free model than the one that wrote the first query
+  include_examples: true    # false = leave the few-shot examples out of the second prompt (more diversity?)
+
+compare:
+  rel_tolerance: 1.0e-6     # numbers equal when within this fraction ...
+  abs_tolerance: 1.0e-9     # ... or this absolute amount; ROUND() to fewer decimals is also accepted

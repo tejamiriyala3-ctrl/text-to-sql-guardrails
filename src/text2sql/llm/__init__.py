@@ -2,6 +2,7 @@
 from text2sql.llm.base import (
     LLM,
     Attempt,
+    AvoidingLLM,
     FakeLLM,
     LLMAuthError,
     LLMError,
@@ -15,7 +16,7 @@ from text2sql.llm.discovery import FreeModel, discover_free_models, select_free_
 from text2sql.llm.openrouter import OpenRouterLLM, get_openrouter_key
 
 __all__ = [
-    "LLM", "Attempt", "FakeLLM", "LLMAuthError", "LLMError", "LLMResult", "QuotaExhausted", "RateLimitedEverywhere",
+    "LLM", "Attempt", "AvoidingLLM", "FakeLLM", "LLMAuthError", "LLMError", "LLMResult", "QuotaExhausted", "RateLimitedEverywhere",
     "parse_json_reply", "ResponseCache", "cache_key", "FreeModel", "discover_free_models",
     "select_free_models", "OpenRouterLLM", "get_openrouter_key",
 ]

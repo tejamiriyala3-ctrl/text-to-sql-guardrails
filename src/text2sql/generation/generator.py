@@ -77,14 +77,23 @@ class SQLGenerator:
             raise ValueError("nothing to repair: the previous result has no SQL")
         return self._run(question, previous.triage, repair_of=(previous.sql, problem))
 
+    def alternative(self, question: str, triage, approach: str) -> GenerationResult:
+        """Step 11: an independent second candidate. It reuses the primary's triage result (no new
+        triage call, so it cannot pause the request for a clarification) and is told HOW to differ
+        (`approach`), but never sees the first SQL."""
+        return self._run(question, triage, approach=approach)
+
     # ------------------------------------------------------------------ internals
-    def _run(self, question: str, triage, repair_of: tuple[str, str] | None = None) -> GenerationResult:
+    def _run(self, question: str, triage, repair_of: tuple[str, str] | None = None,
+             approach: str | None = None) -> GenerationResult:
         selection = self.schema_filter.select(question) if self.schema_filter else None
         prompt = self.builder.build(question, tables=selection.tables if selection else None)
         system = f"{prompt.system}\n\n{OUTPUT_INSTRUCTIONS}"
         base_user = f"{prompt.context}\n\n{prompt.question_block}"
         if triage and triage.assumption:
             base_user += f"\n\nNote: {triage.assumption}"
+        if approach:
+            base_user += f"\n\n{approach}"
 
         calls = 0
         user = base_user
@@ -94,7 +103,7 @@ class SQLGenerator:
             user = base_user + "\n\n" + REPAIR_INSTRUCTIONS.format(sql=repair_of[0].strip(), problem=repair_of[1])
             max_repairs = 0
         while True:
-            purpose = "repair_sql" if (calls > 0 or repair_of is not None) else "generate_sql"
+            purpose = "repair_sql" if (calls > 0 or repair_of is not None) else ("alternative_sql" if approach else "generate_sql")
             result = self.llm.complete(purpose=purpose, system=system, user=user, schema=GeneratedSQL)
             calls += 1
             gen = result.value

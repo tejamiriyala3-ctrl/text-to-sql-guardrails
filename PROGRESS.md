@@ -3,7 +3,7 @@
 **Read this file first at the start of every session, before doing anything else.**
 Companion file: `PROJECT_JOURNAL.md` (append-only, full detail). Spec: `Project_2_Text_to_SQL.docx`.
 
-Last updated: 2026-12-10 (Steps 1–9 complete; 410 offline tests; pipeline now verifies SQL-vs-question by blind back-translation; measured 23/24 wrong flagged, 0/12 correct flagged; Steps 1–9 pushed to GitHub; next: explain step 10)
+Last updated: 2026-12-11 (Steps 1–11 complete; 585 offline tests; complex/suspicious queries now get an independent second query from a different model, compared with the first; measured on 25 wrong answers: 25/25 if always run, 22/25 with the complexity+sanity+verification trigger, 11/25 with complexity+sanity only; Steps 1–11 pushed to GitHub; next: explain step 12)
 
 ## Working protocol
 - `explain step N` → no code, then stop. FORMAT FROM STEP 4 ONWARD (user, 2026-12-08): only (1) Why this step, (2) How this step works, (3) Important steps in this step, (4) Key words to remember, (5) Tools used. Nothing else (no Bigger Picture / Production Reality sections). Journal uses the same format.
@@ -45,8 +45,8 @@ Legend: E = explained, B = built, Q = quiz questions issued.
 | 7 | 2 | Query sandboxing | x | x | issued (answered externally) |
 | 8 | 2 | Execution layer | x | x | issued (answered externally) |
 | 9 | 3 | SQL-to-question verification | x | x | issued (answered externally) |
-| 10 | 3 | Result sanity checking | | | |
-| 11 | 3 | Multi-query validation | | | |
+| 10 | 3 | Result sanity checking | x | x | issued (answered externally) |
+| 11 | 3 | Multi-query validation | x | x | issued (answered externally) |
 | 12 | 3 | Confidence scoring | | | |
 | 13 | 4 | API endpoints | | | |
 | 14 | 4 | Frontend | | | |
@@ -113,6 +113,14 @@ Legend: E = explained, B = built, Q = quiz questions issued.
 | config/verification.yaml, config/verification_set.yaml | Thresholds (0.88 / 0.60) and the labelled calibration set (12 pairs) | 9 |
 | scripts/verify_set.py | LIVE measurement (detection / false-alarm / judge calls); results in logs/verify_set_results.json | 9 |
 | tests/test_verification.py | 70 tests | 9 |
+| src/text2sql/sanity/ (lineage, checks, checker, models) | 9 deterministic result checks against the Step 1 profile; SanityReport with pass rate | 10 |
+| config/sanity.yaml, config/sanity_set.yaml | Tolerances; 16 extra correct queries for false-alarm measurement | 10 |
+| scripts/sanity_set.py | FREE measurement (no LLM): false alarms on all known-correct queries, detection per mutation kind | 10 |
+| tests/test_sanity.py | 101 tests | 10 |
+| src/text2sql/validation/ (compare, alternative, validator, structure, models) | Independent second query (different model, blind prompt), result comparator, trigger rule, AgreementReport | 11 |
+| config/validation.yaml | Trigger kinds, model avoidance, comparison tolerance | 11 |
+| scripts/validate_set.py | LIVE measurement (~12 calls): second-candidate correctness and detection per mutation kind, always-run vs trigger rule | 11 |
+| tests/test_validation.py | 74 tests | 11 |
 | scripts/ask.py | End-to-end demo; --pick N for clarification; --json for the API shape | 8 |
 | logs/query_audit.jsonl (gitignored) | One audit line per question | 8 |
 | .venv/ | Python 3.13.7 virtualenv (SQLAlchemy 2.1.10, psycopg 3.3.9, pydantic 2.14.4, PyYAML 6.0.4, fastembed 0.9.1, onnxruntime 1.32.0, numpy 2.5.5, openai 3.66.0, sqlglot 30.39.0, pandas 3.1.2; no new deps in Step 9) | 1–5 |
@@ -128,12 +136,16 @@ Answered externally by the user (protocol change 2026-12-08). Questions are reco
 - Step 7: 3 questions issued 2026-12-09
 - Step 8: 3 questions issued 2026-12-10
 - Step 9: 3 questions issued 2026-12-10
+- Step 10: 3 questions issued 2026-12-11
+- Step 11: 3 questions issued 2026-12-11
 
 ## Run state (for the next session)
 - Postgres container `text2sql-db` may need `docker compose up -d --wait` (Docker Desktop must be running). Data persists in the `pgdata` volume; reseed with `.venv/bin/python db/seed.py`, then `.venv/bin/python db/apply_roles.py` (creates the sandbox role text2sql_reader; also after any schema change).
 - The DB owner `text2sql` is a SUPERUSER (Docker image default). Use it only for seeding/extraction; all generated SQL runs as text2sql_reader (DATABASE_URL_READONLY in .env).
-- Tests: `.venv/bin/python -m pytest -q` (410 pass offline; requires `python db/apply_roles.py` once after seeding; first run downloads the 64 MB embedding model). Live LLM test: `pytest -m live -s` (uses free quota; cached on rerun). LLM replies cached in .cache/llm/.
+- Tests: `.venv/bin/python -m pytest -q` (585 pass offline; requires `python db/apply_roles.py` once after seeding; first run downloads the 64 MB embedding model). Live LLM test: `pytest -m live -s` (uses free quota; cached on rerun). LLM replies cached in .cache/llm/.
 - Inspect a prompt: `.venv/bin/python scripts/show_prompt.py "<question>"`.
+- Measure multi-query validation (live, ~12 calls, cached after): `.venv/bin/python -u scripts/validate_set.py`.
+- Measure the sanity checks (free, offline): `.venv/bin/python scripts/sanity_set.py`.
 - Measure the verifier (live, ~65 LLM calls first time, cached after): `.venv/bin/python -u scripts/verify_set.py`.
 - Ask end to end: `.venv/bin/python scripts/ask.py "<question>"` (live LLM; cached replies cost no quota).
 
@@ -147,6 +159,10 @@ Answered externally by the user (protocol change 2026-12-08). Questions are reco
 - Carry-over to Steps 10-11: use QueryResponse.frame (exact Decimals; ints with NULLs stay Int64) and result_sha256 for comparisons. Carry-over to Step 13: JSON = response.model_dump(mode="json") (frame and plan_tree excluded).
 - DONE in Step 9: verification is a signal on QueryResponse (status aligned/partial/diverged/unverified, ordinal score, similarity, conflicts, mismatches). Carry-over to Step 12: consume verification.status/score/similarity; treat `unverified` as a missing signal, not a pass.
 - Open (Step 9 findings): (1) add an 'order value' glossary entry (judge accepted AVG(subtotal_amount)); (2) build a way to prefer a different LLM for verification (muse-ember wrote, read and judged nearly everything); (3) thresholds are provisional, recheck on the Step 16 golden set; (4) a live question now costs ~4 free-tier calls (triage, generate, back-translate, judge).
+- DONE in Step 10: QueryResponse.sanity (SanityReport: findings kind impossible/suspicious, checks_run/passed/flagged/skipped, pass_rate = passed/checks run, status clean/flagged/not_checked). Carry-over to Step 12: use pass_rate and status; None / not_checked is a MISSING signal, not a pass. Carry-over to Step 11: the 72 wrong answers sanity cannot see (flip_order, swap_agg, swap_column, change_limit, dropped bounds, COUNT(*) fan-out) are what a second independent query must catch.
+- Open (Step 10 findings): (1) the Step 1 profile is a snapshot: new data (e.g. 2026 orders) would make valid filters look 'impossible' until the schema is re-extracted; (2) COUNT(*) fan-out and wrong join keys are not detected; (3) planner-estimate vs actual rows was measured and dropped (27% of correct queries >10x off).
+- DONE in Step 11: QueryResponse.agreement (AgreementReport: status agree/partial/diverge/not_compared/skipped, level, description, same_model, same_structure, alt_sql, alt_model, alt_rows only on a problem). Carry-over to Step 12: treat `agree` as MODERATE evidence (shared misreadings survive), `diverge` as 'check this' (3 of 3 divergences on correct references were interpretation/convention differences), and `not_compared` / `skipped` as MISSING signals, never agreement; `same_model` or `same_structure` agreement is weaker.
+- Open (Step 11 findings): (1) the Step 9 reference for `signups-2024` counts soft-deleted customers, against the semantic-layer convention (the second query followed the convention); decide and fix the reference, which shifts Step 9's measurement base; (2) 'units sold' is ambiguous (order_items vs inventory_movements): consider a glossary entry; (3) the second query took ~23 s live; (4) the trigger rule alone misses single-table wrong answers (11/25), it relies on Step 9's flag to reach 22/25; (5) the few-shot-free second prompt (config switch) is unmeasured.
 - Known quirk (Step 8): the executor's server-side cursor turns DML into syntax errors (sqlstate 42601 -> classified sql_error -> repairable). The guardrail blocks DML first; if it ever failed, one repair call would be spent, and the repair is re-checked.
 - Step 5 revision note: llm/openrouter.py gained call_deadline_s (hard 60 s per-call deadline) after a 30-min stall in a live run.
 - Step 4 revision notes: prompt.models.Interpretation gained aliases + example_sql; revenue entries in semantic_layer.yaml extended; pytest 'live' marker.

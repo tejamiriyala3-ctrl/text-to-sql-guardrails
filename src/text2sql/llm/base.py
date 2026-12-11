@@ -96,8 +96,10 @@ class FakeLLM:
         self.model = model
         self.calls: list[dict[str, str]] = []
 
-    def complete(self, *, purpose: str, system: str, user: str, schema: type[T]) -> LLMResult[T]:
-        self.calls.append({"purpose": purpose, "system": system, "user": user})
+    def complete(self, *, purpose: str, system: str, user: str, schema: type[T],
+                 avoid_models: frozenset[str] = frozenset()) -> LLMResult[T]:
+        self.calls.append({"purpose": purpose, "system": system, "user": user,
+                           "avoid_models": frozenset(avoid_models)})
         reply = self.responder(purpose, system, user)
         text = reply if isinstance(reply, str) else json.dumps(reply)
         try:
@@ -106,3 +108,17 @@ class FakeLLM:
             raise LLMError(str(exc), [Attempt(self.model, "fake", "invalid_json", str(exc))]) from exc
         return LLMResult(value=value, model=self.model, cached=False,
                          attempts=[Attempt(self.model, "fake", "ok")])
+
+
+class AvoidingLLM:
+    """Wraps an LLM so every call asks it to prefer models OTHER than `avoid_models` (Step 11: the
+    second, independent SQL candidate should come from a different model than the first when the
+    chain allows it). It is a preference, not a guarantee: if only the avoided model is left it
+    is used, and the caller can see which model answered (LLMResult.model)."""
+
+    def __init__(self, inner: Any, avoid_models: set[str] | frozenset[str]):
+        self.inner = inner
+        self.avoid_models = frozenset(avoid_models)
+
+    def complete(self, **kwargs: Any) -> LLMResult:
+        return self.inner.complete(**kwargs, avoid_models=self.avoid_models)

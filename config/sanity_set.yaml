@@ -1,0 +1,23 @@
+# Correct queries for measuring the Step 10 sanity checks (scripts/sanity_set.py). Unlike the
+# Step 9 set they need no question: the checks look at the SQL and its RESULT. Every entry must
+# run on the current data and be a sensible answer; several are chosen to tempt a false alarm
+# (a legitimately NULL-heavy column, the undeclared shipments-orders join, a percentage).
+version: 1
+
+queries:
+  - {id: delivered-lower, sql: "SELECT COUNT(*) AS delivered FROM orders WHERE lower(status) = 'delivered'"}
+  - {id: units-2025, sql: "SELECT SUM(oi.quantity) AS units FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.order_date >= DATE '2025-01-01' AND o.order_date < DATE '2026-01-01'"}
+  - {id: price-stats, sql: "SELECT AVG(unit_price) AS avg_price, MIN(unit_price) AS min_price, MAX(unit_price) AS max_price FROM products WHERE is_deleted = false"}
+  - {id: buyers-2025, sql: "SELECT COUNT(DISTINCT customer_id) AS buyers FROM orders WHERE order_date >= DATE '2025-01-01' AND order_date < DATE '2026-01-01'"}
+  - {id: shipments-null-delivered, sql: "SELECT id, carrier, delivered_at FROM shipments ORDER BY id LIMIT 500"}
+  - {id: orders-coupon-listing, sql: "SELECT id, coupon_id FROM orders ORDER BY id LIMIT 500"}
+  - {id: revenue-by-month-2025, sql: "SELECT date_trunc('month', order_date) AS month, SUM(total_amount) AS revenue FROM orders WHERE order_date >= DATE '2025-01-01' AND order_date < DATE '2026-01-01' GROUP BY 1 ORDER BY 1"}
+  - {id: pct-delivered, sql: "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE lower(status) = 'delivered') / COUNT(*), 1) AS pct_delivered FROM orders"}
+  - {id: days-to-delivery-by-carrier, sql: "SELECT sh.carrier, ROUND(AVG(EXTRACT(EPOCH FROM (sh.delivered_at - o.order_date)) / 86400)::numeric, 1) AS avg_days FROM shipments sh JOIN orders o ON o.id = sh.order_ref WHERE sh.delivered_at IS NOT NULL GROUP BY sh.carrier ORDER BY avg_days"}
+  - {id: orders-per-segment, sql: "SELECT c.cust_seg_cd, COUNT(o.id) AS orders FROM customers c JOIN orders o ON o.customer_id = c.id GROUP BY c.cust_seg_cd ORDER BY orders DESC"}
+  - {id: paid-2025, sql: "SELECT SUM(amount) AS total_paid FROM payments WHERE paid_at >= DATE '2025-01-01' AND paid_at < DATE '2026-01-01'"}
+  - {id: returned-item-rows, sql: "SELECT COUNT(*) AS item_rows FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE lower(o.status) = 'returned'"}
+  - {id: rating-by-category, sql: "SELECT c.name, AVG(r.rating) AS avg_rating FROM reviews r JOIN products p ON p.id = r.product_id JOIN categories c ON c.id = p.category_id GROUP BY c.name ORDER BY avg_rating DESC"}
+  - {id: refunded-2025-orders, sql: "SELECT SUM(r.amount) AS refunded FROM refunds r JOIN orders o ON o.id = r.order_id WHERE o.order_date >= DATE '2025-01-01' AND o.order_date < DATE '2026-01-01'"}
+  - {id: top-products-units, sql: "SELECT p.name, SUM(oi.quantity) AS units FROM order_items oi JOIN products p ON p.id = oi.product_id GROUP BY p.name ORDER BY units DESC LIMIT 10"}
+  - {id: active-customers, sql: "SELECT COUNT(*) AS active FROM customers WHERE is_deleted = false"}

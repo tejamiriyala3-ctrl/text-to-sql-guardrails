@@ -181,8 +181,8 @@ Tick a step only when its section (explain + build + quiz questions issued) is c
 
 **Phase 3: Hallucination Detection System**
 - [x] Step 9 (Phase 3): SQL-to-question verification
-- [ ] Step 10 (Phase 3): Result sanity checking
-- [ ] Step 11 (Phase 3): Multi-query validation
+- [x] Step 10 (Phase 3): Result sanity checking
+- [x] Step 11 (Phase 3): Multi-query validation
 - [ ] Step 12 (Phase 3): Confidence scoring system
 
 **Phase 4: Query Interface**
@@ -2238,6 +2238,268 @@ Blocking on low alignment; preferring a different model for the verifier; verify
 
 - Back-translation checks intent, the one thing the earlier syntax, safety and execution layers cannot.
 - Cheap, exact checks first, an LLM only where they are not decisive, and an honest "unverified" when nothing could be checked.
+
+## Step 10 (Phase 3): Result sanity checking
+
+### Explanation (written 2026-12-10, before any code; short format: Why / How it works / Important steps / Key words / Tools)
+
+#### Why this step
+
+- **Step 9 checks the question against the SQL; nothing checked the answer.** A query can match the question and still return nonsense: a fan-out join counts every order several times, a filter on `'delivered'` silently drops the `'Delivered'` rows, a year outside the data returns zero.
+- **Some wrong answers are impossible, not just unlikely** (an average above the column's maximum, a count larger than its table). A rule can catch these without knowing the right answer.
+- **The data already defines "plausible".** Step 1 stored each column's min, max, null fraction, distinct count and sample values; after prompt building nothing used them.
+- **It feeds Step 12** (which needs a sanity pass rate that counts a check that could not run differently from one that passed), and it costs no LLM quota.
+
+#### How this step works
+
+1. After execution the checker receives the result frame, the SQL's syntax tree and the Step 1 profiles.
+2. It maps each output column to what produced it (lineage); anything it cannot read is "not applicable", never guessed.
+3. Each applicable check returns pass, flag (with a plain-English finding) or skip.
+4. The report carries the findings and counts (run, passed, flagged, skipped); it is attached to the response, shown as warnings and written to the audit log. It never blocks.
+5. Thresholds are measured on correct queries (must stay unflagged) and deliberately broken ones.
+
+#### Important steps in this step
+
+Impossible-value checks (AVG/MIN/MAX outside the column's range, a count above the table), a filter-value check (a literal the column never contains, and the casing trap), date and number ranges outside the data, emptiness, NULL-heavy output columns compared with the column's own profile, duplicate rows, fan-out risk. "Not applicable" never counts as a pass. Honest limit: sanity checks catch impossible and suspicious answers, not plausible wrong ones (Step 11's job). Defaults applied (the user gave no answer): profile-only, no extra COUNT queries; a visible zero-row warning.
+
+#### Key words to remember
+
+Sanity check versus correctness check; invariant; lineage; profile; fan-out; casing trap; finding and severity; not applicable; pass rate; false positive; stale profile.
+
+#### Tools used
+
+Step 1 column profiles and row estimates; pandas (the result frame); sqlglot (lineage, filter literals); Pydantic 2; pytest plus the Step 9 mutation generator. No new dependencies, no LLM calls.
+
+### Build (completed 2026-12-11)
+
+**Result:** every executed query now carries a `sanity` report: nine deterministic checks run against the result and the Step 1 profile, shown as warnings, never blocking. **511 offline tests pass** (410 before, 101 new). Measured with no LLM and no quota: **0 of 55 verified-correct queries flagged**, and **24 of 96 wrong answers flagged**. The second number is low on purpose and is explained below.
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/sanity/lineage.py` | Maps each output column to its source (`AVG(orders.total_amount)`, a bare column, ...) by position; gives up honestly on unions, CTE columns and expressions |
+| `src/text2sql/sanity/checks.py` | The nine checks |
+| `src/text2sql/sanity/checker.py` | `SanityChecker`; builds the parent/child table map from declared FKs plus the join hint |
+| `src/text2sql/sanity/models.py` | `Finding`, `CheckResult`, `SanityReport` (computed counts, pass rate, status), config |
+| `config/sanity.yaml` | Tolerances and a switch-off list |
+| `config/sanity_set.yaml` | 16 extra correct queries chosen to tempt false alarms |
+| `scripts/sanity_set.py` | Free measurement over all known-correct queries and their broken copies |
+| `tests/test_sanity.py` | 101 tests |
+
+The nine checks: `aggregate_in_range`, `count_within_table`, `filter_values_known`, `filter_range_in_data`, `fan_out_risk`, `empty_result`, `null_heavy_columns`, `duplicate_rows`, `percentage_range`.
+
+#### How it works
+
+- **Impossible versus suspicious.** An AVG outside the column's [min, max], a COUNT above a single table's rows, a literal the column never contains, a range outside the data's span, a percentage over 100 are "impossible". A case-sensitive filter when a case variant exists, an empty result, a fan-out risk, a NULL-heavy join column, duplicate rows with a primary key are "suspicious" (usually wrong, occasionally legitimate).
+- **The casing trap, three ways:** `status = 'delivered'` is suspicious (a `'Delivered'` variant exists, so rows are missed); `lower(status) = 'delivered'` passes; `lower(status) = 'Delivered'` is impossible.
+- **Value lists must be complete to be trusted:** a column's list is used only when `len(sample_values) == distinct_count`. `categories.name` has 12 distinct values but 10 samples, so an unseen category is not called invented (tested).
+- **Ranges are per column, not global:** `customers.created_at` starts in 2023 and `payments.paid_at` ends 2026-01-01 00:10; a range is flagged only when it cannot overlap that column's own [min, max]. Strict operators are exact (`rating > 5` is empty because 5 is the maximum; `rating >= 5` is not).
+- **Fan-out:** SUM/AVG/COUNT(column) over a table while also joining a table that can have many rows per row of it (its child, or a sibling child of a shared parent such as order_items and payments under orders). Parents and grandparents are safe. `COUNT(DISTINCT ...)` is the fix, so it is exempt. The undeclared `shipments.order_ref -> orders.id` join is included through the semantic-layer hint, and the few-shot `ex-hint-join` query is verified not to be flagged.
+- **The pass rate** is passed divided by checks that actually ran; a skipped check is excluded. Nothing run gives `None` and status `not_checked`, not a perfect score. A typical query runs 3 of the 9 checks (the live demo: 3 run, 3 passed, 6 skipped, 0.9 ms).
+- **In the pipeline:** it runs on the SQL that actually ran (the guardrail's output), only after a successful execution, before the Step 9 verifier. A crash becomes "could not be checked", never an exception.
+
+#### Measurement (`scripts/sanity_set.py`, no LLM)
+
+Part 1, false alarms: 56 correct queries (Step 6 benign set, few-shot examples, glossary examples, the Step 9 pairs, the new sanity set); 55 executed (the remaining one filters on personal data, which the reader cannot run, Step 7). **0 flagged.** A test pins that list as empty, and a second test proves every check ran on at least one of those queries (otherwise "no false alarms" would mean nothing).
+
+Part 2, wrong answers: 121 broken copies; 96 returned a different result from the original.
+
+| Breakage | Result changed | Flagged |
+|---|---|---|
+| year_shift (often into 2026, outside the data) | 13 | 9 |
+| fanout_join (a child table joined in) | 18 | 10 |
+| drop_lower (the casing trap) | 3 | 3 |
+| drop_distinct | 2 | 1 |
+| wrong_join_key | 10 | 1 |
+| flip_order | 11 | 0 |
+| drop_filter | 10 | 0 |
+| swap_agg | 12 | 0 |
+| swap_column | 6 | 0 |
+| change_limit | 6 | 0 |
+| change_literal | 5 | 0 |
+| inner_to_left | 0 | 0 (no result change on this data) |
+| **Total** | **96** | **24** |
+
+#### Why each design choice
+
+- **24 of 96 is the honest answer.** A sorted-the-wrong-way or wrong-column result sits inside the data's normal range; no sanity rule can know it is wrong. A test pins that limit ("plausible wrong answers are not caught by design"), so a later change must update it consciously. Steps 9 and 11 are the layers for those.
+- **No extra COUNT queries:** the checker reads only rows already fetched and the stored profile; nothing new touches the database.
+- **Skip, never guess:** an expression, a CTE column or a union produces "not applicable".
+- **COUNT(*) is exempt from the fan-out check:** joining orders to order_items and counting rows gave 1,652 instead of 770, and that is not caught. It counts the joined grain, which may be what was asked; only the question can say (that is the Step 9 verifier's reading of the SQL).
+
+#### What I found while building (honest notes)
+
+1. **The first measurement caught only 16 of 96.** The fan-out rule looked only at children of the aggregated table, so a sibling (SUM over order_items while joining payments, both children of orders) multiplied rows undetected. I rewrote it around ancestors (joined tables that are not parents or grandparents of the aggregated table are risky), and made the value check look inside OR, CASE and FILTER (downgraded to "suspicious" outside the top-level AND chain). That raised it to 24 with the false-alarm count still 0.
+2. **Two of my test expectations were wrong, not the code:** the data's first order is at 01:09 on 2024-01-01, so `order_date < DATE '2024-01-01'` really is empty; and `rating > 5` is empty because 5 is the maximum. Boundaries are now exact.
+3. **The planner-estimate check from the explanation was dropped, with evidence.** The plan root is always the guardrail's sentinel Limit node, so I read the node below it and compared with the actual row count on 48 correct queries: median ratio 1.0 but the 90th percentile is 451 times and 27% are off by more than 10 times. It would false-alarm constantly.
+4. **A dead branch and a weak test were found by mutation checks.** A "capitals in lower()" branch was subsumed by the next branch (removed); a duplicate-rows test could not tell "skipped because no primary key" from "skipped because it crashed" (it now asserts the reason). **21 of 21 code mutations caught**, including: range bounds, count tolerance, the distinct bound, incomplete lists treated as complete, the casing detection, OR handled as strict, the exact boundary, string dates, ancestors not exempt, DISTINCT not exempt, skips counted as run, checking the model's SQL instead of the executed SQL, and a checker crash propagating.
+5. **The profile is a snapshot.** If new orders arrive in 2026, `order_date >= '2026-01-01'` would be flagged as impossible until the schema is re-extracted. Row estimates are planner estimates (hence the 10% tolerance). Refreshing the profile is not built.
+6. **Not caught, by design or by reach:** COUNT(*) fan-out, wrong join keys (1 of 10), dropped range bounds, anything plausible.
+
+#### Revision notes (earlier code changed in Step 10)
+
+- **Step 8:** `QueryResponse.sanity`, `Timings.sanity_ms`; `QueryPipeline(..., sanity=None)` (optional, so all earlier tests are unchanged); the audit line gained a `sanity` summary; `build_pipeline(sanity=True)`; `scripts/ask.py` prints the result checks.
+- **Step 9:** `mutations.py` gained `RESULT_MUTATORS` and `ALL_MUTATORS` (fanout_join, drop_lower, wrong_join_key, inner_to_left). The default `mutate_sql(...)` still uses only the original eight kinds, so Step 9's tests and set are unchanged.
+- No dependency changes.
+
+#### What was deliberately left out
+
+Blocking on a finding; the planner-estimate check (measured, dropped); exact `COUNT(*)` queries against tables; refreshing the profile; flagging `COUNT(*)` fan-out; detecting wrong join keys; per-query-type thresholds; bounds on SUM from row counts (too loose to catch anything real).
+
+#### Key Takeaways (build)
+
+- A check should flag only what is impossible or suspicious and say plainly what it cannot see: 0 false alarms on 55 correct queries and 24 of 96 wrong answers caught is a result, not a failure.
+- "Not applicable" is a third state. Counting it as a pass would inflate the score the Step 12 confidence depends on.
+- Use the data's own facts (per-column ranges, complete value lists, a column's own null rate) instead of global rules; each trap in this dataset (the 2023 customers, the 2026 payments, the sparse coupon column, the 12-value category list) was a false alarm waiting to happen.
+- Measure before keeping a check: the planner-estimate idea sounded right and was wrong 27% of the time.
+
+### Quiz (issued 2026-12-11)
+
+1. **(Scenario)** The model writes `SELECT SUM(o.total_amount) FROM orders o JOIN order_items oi ON oi.order_id = o.id` for "What is total order revenue?" and it returns about 2.1 times the true total. Which check fires, with what severity and what message, and what does the response contain (warnings, pass rate, outcome, rows)? Now change `SUM(o.total_amount)` to `COUNT(*)` and the question to "How many orders are there?": why does nothing fire, and which other layer could notice?
+2. **(Scenario)** A query filters `WHERE status = 'delivered'`; another filters `WHERE lower(status) = 'Delivered'`; a third filters `WHERE name = 'Nonexistent Category'` on `categories`. Say what happens for each and why they differ. Then: new orders dated 2026 arrive and nobody re-extracts the schema. What false finding appears, why, and what would you do about it?
+3. **(Conceptual)** Why must "skipped" be excluded from the pass rate, and what would go wrong in Step 12 if it were counted as a pass? Explain what the two measured numbers (0 of 55 and 24 of 96) each mean, and why a low second number does not mean the checks are bad. Why was the planner-estimate check dropped?
+
+*Answers: done externally by the user.*
+
+#### Key Takeaways (Step 10 overall)
+
+- Steps 9 and 10 are different nets: one reads the SQL's meaning against the question, the other tests the answer against the data's own limits. Neither claims correctness.
+- Everything here is deterministic, free and logged, so a flag can always be traced to a specific number.
+
+## Step 11 (Phase 3): Multi-query validation
+
+### Explanation (written 2026-12-11, before any code; short format: Why / How it works / Important steps / Key words / Tools)
+
+#### Why this step
+
+- Steps 9 and 10 cannot see plausible wrong answers (Step 10 caught only 24 of 96; it missed every flipped sort, swapped aggregate, swapped column and dropped bound; Step 9's single reader can share the writer's blind spots).
+- A second, independent answer is evidence neither has: if two separately written queries return the same data, an implementation slip in one is unlikely; if they disagree, at least one is wrong or the question is ambiguous.
+- The spec: generate two approaches independently, run both, compare, present both when they diverge. It feeds Step 12 as the multi-query agreement signal.
+- It costs real quota: at least one extra generation per question.
+
+#### How this step works
+
+1. After the first query ran, a second generation call writes SQL for the same question, blind to the first SQL and steered to a structurally different approach.
+2. The second query takes the full path (static checks, guardrail, sandboxed executor); it is as untrusted as the first.
+3. A result comparator normalises, then decides: agree, partial, diverge, not compared.
+4. On divergence the response carries both results, both SQL texts and a plain-English description of the difference. The first result stays the primary answer.
+
+#### Important steps in this step
+
+Independence (blind prompt, a different model where the chain allows it, steering to a different structure); a real result comparator (aliases, column and row order, numeric types and rounding, extra helper columns, top-N ties, truncation); a trigger rule for "complex questions" (the spec does not define it): complex SQL or another suspicious signal; quota maths; agreement is moderate evidence while disagreement is the stronger signal (the spec's "strong correctness signal" overstates it); measured cheaply by generating one second candidate per question and comparing it with the reference and every broken copy. Defaults applied (the user gave no answer): complex-or-flagged trigger, no auto-swap of the primary answer.
+
+#### Key words to remember
+
+Independent candidate; blind generation; result equivalence and normalisation; agreement, partial agreement, divergence; correlated error; implementation versus interpretation error; tie risk; trigger rule; primary and alternative result; asymmetric evidence.
+
+#### Tools used
+
+The generator and LLM client; the guardrail and sandboxed executor; pandas; sqlglot (complexity rule, mutations); Steps 9 and 10 outputs for the trigger; Pydantic 2; pytest with the FakeLLM. No new dependencies.
+
+### Build (completed 2026-12-11)
+
+**Result:** for complex or suspicious queries the pipeline now writes a second, independent query with a different model, runs it through the same guardrail and sandbox, and compares the two results. The response carries an `agreement` report (`agree`, `partial`, `diverge`, `not_compared`, `skipped`); on a divergence it also carries the second result and a plain-English difference. It is a signal: the first result is still the answer. **585 offline tests pass** (511 before, 74 new). Live measurement below.
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/validation/compare.py` | The result comparator (the hard part) |
+| `src/text2sql/validation/alternative.py` | The blind second-candidate generator with a structure-changing prompt and model avoidance |
+| `src/text2sql/validation/validator.py` | `MultiQueryValidator`: trigger rule, second query through the guardrail and sandbox, comparison, `AgreementReport` |
+| `src/text2sql/validation/structure.py` | Complexity, the author's ORDER BY / LIMIT, structural signature |
+| `src/text2sql/validation/models.py`, `config/validation.yaml` | Report model and strict config (trigger kinds, tolerance, model avoidance) |
+| `scripts/validate_set.py` | Live measurement (about 12 free-tier calls, cached on rerun) |
+| `tests/test_validation.py` | 74 tests |
+
+#### How it works
+
+- **Trigger rule** (the spec says "for complex questions" and never defines it): run when the first SQL has a join, subquery, CTE, set operation, window function, two or more aggregates or HAVING, or when another signal is already suspicious (verification partial/diverged, or sanity findings). `unverified` is deliberately not a trigger: it usually means the quota is gone and a second generation would fail too. Everything else logs `skipped`, which is not agreement.
+- **Independence:**
+  - The second prompt never contains the first SQL (tested). It is told to reach the answer by a structurally different route (aggregate before joining, EXISTS or IN instead of a join, conditional aggregation or a window function).
+  - It reuses the primary's triage result: no second triage call, so it cannot pause the request, and an assumed or clarified interpretation carries over (tested).
+  - It prefers a different model. The LLM layer runs at temperature 0, so one model asked twice tends to repeat itself. `complete(..., avoid_models=...)` moves the named models to the end of the chain; a cached reply from an avoided model is treated as a miss, otherwise the cache would silently defeat the preference. If the chain falls back to the same model the report says `same_model: true`.
+  - Identical guardrail output means not independent: `not_compared`, never agreement.
+  - `same_structure` records when the two queries have the same tables, joins and aggregates despite different text.
+- **The comparator** normalises before comparing: column aliases and order are ignored (columns are matched by their values); row order matters only if both queries have an ORDER BY; Decimal equals float; a ROUND()ed value equals the value it rounds; a date equals midnight; NULL equals NULL; one side may have an extra helper column (noted). It deliberately calls a subset or superset a divergence, not partial agreement, because a dropped filter returns a superset of the right rows. A top-N list whose numbers match but whose labels differ is `partial` (a tie). Truncated results and rows picked by LIMIT without ORDER BY give `not_compared`. Pinned: 770 against 1652 diverges, 81.1 against 81.2 (Step 10's fan-out mutant) diverges, `Decimal('525.5')` equals `525.5`.
+- **Failure handling:** a blocked, invalid, cannot-answer, timed-out, failed or truncated second query, or an LLM outage in the second call, all give `not_compared` with a reason and a warning. The primary's `model`, `sql_generated`, `explanation` and `attempts` are never overwritten; the second candidate's calls are added to `llm_calls`; its guardrail audit line has its own source label (`llm_alt`) and the same request id.
+
+#### Measurement (`scripts/validate_set.py`, 12 questions from the Step 9 set)
+
+One second candidate per question was generated once (avoiding `meta/muse-ember-1.1:free`, which wrote nearly everything earlier) and compared with the hand-written reference, then with every broken copy of the reference.
+
+| | Result |
+|---|---|
+| Second candidates produced and run | 12 of 12, all by `nvidia/nemotron-3.5-super-vl:free` (none fell back to the avoided model) |
+| Matched the reference | 9 of 12 |
+| The 3 that did not | all interpretation or convention differences, not implementation slips (below) |
+
+Detection, on the 9 questions where the second query matched the reference (25 broken first-queries whose result really differs):
+
+| Breakage | Wrong answers | Caught if always run | Trigger fires | Caught under the trigger rule |
+|---|---|---|---|---|
+| year_shift | 6 | 6 | 5 | 5 |
+| flip_order | 3 | 3 | 0 | 0 |
+| drop_filter | 3 | 3 | 0 | 0 |
+| swap_agg | 2 | 2 | 0 | 0 |
+| change_limit | 2 | 2 | 0 | 0 |
+| change_literal | 2 | 2 | 0 | 0 |
+| swap_column | 1 | 1 | 0 | 0 |
+| drop_distinct | 1 | 1 | 1 | 1 |
+| fanout_join | 4 | 4 | 4 | 4 |
+| wrong_join_key | 1 | 1 | 1 | 1 |
+| drop_lower, inner_to_left | 0 | none arose | | |
+| **Total** | **25** | **25** | **11** | **11** |
+
+With a Step 9 verification flag also allowed to trigger it (known for 12 of the 14 mutants the other rules skip): the trigger fires for 22 of 25 and catches 22.
+
+#### Why each design choice
+
+- **A different model matters more than a different prompt.** At temperature 0 one model repeats itself, and Step 9 showed one model wrote, read and judged almost everything. In the measurement every second candidate came from a different model.
+- **Divergence is the strong signal, agreement the moderate one.** Agreement removes implementation errors (fan-out, wrong aggregate); it cannot remove a misreading that both queries share. Step 12 should weigh them asymmetrically.
+- **The trigger exists for cost.** A second generation is at least one more free-tier call (about 23 s on the live demo), so single-table lookups are skipped.
+
+#### What I found while building (honest notes)
+
+1. **The trigger rule alone catches 11 of 25, always-run catches 25 of 25.** Every single-table wrong answer (flipped sort, swapped aggregate, dropped filter, wrong column, wrong limit) is skipped by the complexity rule, and Step 10's sanity report is clean for them. The Step 9 verifier flags most of them, which lifts the rule to 22 of 25. That layering is the point, but it means the second query's value rests on Step 9. Three wrong answers (two with no Step 9 reading, one that Step 9 called aligned) are still missed under the trigger rule.
+2. **The 3 divergences from reference queries are not implementation errors, and one of them is my reference being questionable.** (a) `signups-2024`: the second query excluded soft-deleted customers, following the semantic layer's convention, and returned 1646 against the reference's 1674. The reference breaks the project's own convention. (b) `lowest-rated-products`: the second query kept only active products. (c) `units-sold-2024`: it read "units sold" as stock movements (5908) instead of order items (18172). So a divergence means "at least one is wrong or the question is ambiguous", and that is exactly what it showed. I left the Step 9 reference unchanged (changing it would move Step 9's measurement base) and logged it as an open item.
+3. **The first comparator could not describe a scalar difference.** It said only "no column has the same values". Same-shape results are now compared position by position, giving "770 against 1652 (+114.5%)".
+4. **Rounding tolerance has a known looseness:** an integer 3 against 3.2 is accepted as "3.2 rounded to 0 places". The rule is "the other value rounds exactly to it", which is the definition; the risk is documented rather than hidden.
+5. **A bug in my complexity rule:** a plain `SELECT 1 UNION ALL SELECT 2` was reported as containing a subquery (two SELECTs). Fixed by counting only SELECTs nested inside another query, not CTE definitions, union branches or a parenthesised root.
+6. **Mutation checks: 20 of 20 caught** (one survived first, then a test closed it): the first SQL leaking into the second prompt, skipping the guardrail, an LLM outage escaping, identical SQL counted as agreement, a different row count counted as partial, a looser tolerance, ordered comparison when only one query is ordered, truncated results compared, the trigger ignoring complexity, `same_model` never set, model avoidance ignored or reversed, a cached reply from an avoided model returned, `skipped` counted as support, `unverified` triggering it, ties reported as divergence, LIMIT without ORDER BY compared, the rounding rule removed, and the second candidate not inheriting the primary's triage. The survivor was that last one: nothing tested it until a test asserted the assumption note reaches the second prompt.
+7. **Latency:** the live demo's second query took about 23.5 seconds (a slow free model). That is worth knowing before it runs on every complex question.
+
+#### Revision notes (earlier code changed in Step 11)
+
+- **LLM layer (Step 4):** `OpenRouterLLM.complete(..., avoid_models=)`, `FakeLLM` accepts and records it, new `AvoidingLLM` wrapper; the cache returns a hit only if its model is not avoided.
+- **Generator (Step 5):** new `SQLGenerator.alternative()` and an `approach` text added to the user prompt; the purpose label is `alternative_sql`. Step 5's tests are unchanged and pass.
+- **Pipeline (Step 8):** `QueryResponse.agreement`, `Timings.validation_ms`, `QueryPipeline(..., validator=None)` (optional, so earlier tests are unchanged; its engine is checked with `verify_sandbox` like the others), the audit line gained an `agreement` summary, `build_pipeline(validate=True)`, `scripts/ask.py` prints the second query.
+- No change to Steps 6, 9 or 10; no dependency changes.
+
+#### What was deliberately left out
+
+Auto-swapping the primary answer; an LLM judge choosing between candidates; a third candidate; verifying the second query's wording (Step 9) and repairing its runtime errors (one extra call each); the few-shot-free second prompt (a config switch exists, not measured); a no-LLM second query made by rewriting the first; a decision about the soft-delete convention for the Step 9 reference.
+
+#### Key Takeaways (build)
+
+- Independence has to be engineered: blind prompt, different model, structural steer, and a check that the SQL really differs. Two copies of one opinion are not two opinions.
+- The comparator is most of the work: results are equal modulo aliases, order, types, rounding and helper columns, and wrong in ways that look like partial agreement (a superset).
+- A disagreement is a question, not a verdict: here every divergence on a correct reference was an ambiguity or a convention.
+- Layering matters: the second query's cost-effective trigger leans on the cheaper signals before it.
+
+### Quiz (issued 2026-12-11)
+
+1. **(Scenario)** The model writes `SELECT name, unit_price FROM products WHERE is_deleted = false ORDER BY unit_price ASC LIMIT 5` for "List the 5 most expensive active products." Walk through what the pipeline does with the second query: is it triggered, by which rule or signal, and what changes if Step 9 does not flag it? If it does run and the second query sorts descending, what does the response contain (status, both results, warnings), which result is the primary answer, and what should the user do?
+2. **(Scenario)** For "How many customers signed up in 2024?" the first query returns 1674 and the second returns 1646 because it excluded soft-deleted customers. What status do you get, and is either query "wrong"? How should the system present it, why is disagreement a stronger signal than agreement, and what should Step 12's confidence score do with this signal?
+3. **(Conceptual)** Why is the same model asked twice not two independent opinions here, and name three mechanisms that restore independence (including the cache pitfall)? Name three normalisations the comparator performs and explain why a subset of rows is a divergence and not "partial agreement". Why are `not_compared` and `skipped` never counted as agreement?
+
+*Answers: done externally by the user.*
+
+#### Key Takeaways (Step 11 overall)
+
+- Steps 9, 10 and 11 are three different nets (meaning, limits, an independent answer); none claims correctness, and each has a measured blind spot.
+- The cost of the strongest net is paid only where the cheaper ones suggest it is needed.
 
 ---
 

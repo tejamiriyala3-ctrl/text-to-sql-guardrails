@@ -143,6 +143,59 @@ def _drop_distinct(root: exp.Expression, schema: SchemaInfo) -> bool:
     return False
 
 
+# ---- Step 10 additions: mistakes that show up in the RESULT (numbers), not just in the wording
+def _scope_tables(root: exp.Expression) -> list[exp.Table]:
+    return [t for t in root.find_all(exp.Table) if t.find_ancestor(exp.Select) is root]
+
+
+def _fanout_join(root: exp.Expression, schema: SchemaInfo) -> bool:
+    """Join a child table that has many rows per parent row: sums, averages and counts repeat."""
+    if not isinstance(root, exp.Select):
+        return False
+    scope = _scope_tables(root)
+    names = {t.name for t in scope}
+    for parent in scope:
+        for child in schema.tables:
+            if child.name in names:
+                continue
+            for fk in child.foreign_keys:
+                if fk.ref_table == parent.name and len(fk.columns) == 1:
+                    alias = f"fo_{child.name}"
+                    root.join(f"{child.name} AS {alias}", on=f"{alias}.{fk.columns[0]} = {parent.alias_or_name}.{fk.ref_columns[0]}",
+                              join_type="inner", dialect=DIALECT, copy=False)
+                    return True
+    return False
+
+
+def _drop_lower(root: exp.Expression, schema: SchemaInfo) -> bool:
+    """lower(status) = 'delivered'  ->  status = 'delivered': the casing trap."""
+    for low in root.find_all(exp.Lower):
+        if isinstance(low.this, exp.Column):
+            low.replace(low.this.copy())
+            return True
+    return False
+
+
+def _wrong_join_key(root: exp.Expression, schema: SchemaInfo) -> bool:
+    """Join on the child's own id instead of its foreign key: plausible-looking, wrong numbers."""
+    for join in root.find_all(exp.Join):
+        on = join.args.get("on")
+        if isinstance(on, exp.EQ):
+            for side in (on.this, on.expression):
+                if isinstance(side, exp.Column) and (side.name.endswith("_id") or side.name == "order_ref"):
+                    side.set("this", exp.to_identifier("id"))
+                    return True
+    return False
+
+
+def _inner_to_left(root: exp.Expression, schema: SchemaInfo) -> bool:
+    for join in root.find_all(exp.Join):
+        if not join.args.get("side") and not join.args.get("kind"):
+            join.set("side", "LEFT")
+            return True
+    return False
+
+
 MUTATORS = {
     "year_shift": _year_shift,
     "flip_order": _flip_order,
@@ -153,14 +206,22 @@ MUTATORS = {
     "swap_column": _swap_column,
     "drop_distinct": _drop_distinct,
 }
+RESULT_MUTATORS = {
+    "fanout_join": _fanout_join,
+    "drop_lower": _drop_lower,
+    "wrong_join_key": _wrong_join_key,
+    "inner_to_left": _inner_to_left,
+}
+ALL_MUTATORS = {**MUTATORS, **RESULT_MUTATORS}
 
 
 def mutate_sql(sql: str, schema: SchemaInfo, kinds: list[str] | None = None) -> list[Mutation]:
-    """All valid mutants of `sql` (at most one per kind), in a fixed order."""
+    """All valid mutants of `sql` (at most one per kind), in a fixed order. By default only the
+    Step 9 kinds; pass kinds=list(ALL_MUTATORS) to include the Step 10 result-oriented ones."""
     out: list[Mutation] = []
     for kind in kinds or list(MUTATORS):
         root = sqlglot.parse_one(sql, read=DIALECT)
-        if not MUTATORS[kind](root, schema):
+        if not ALL_MUTATORS[kind](root, schema):
             continue
         new = root.sql(dialect=DIALECT, comments=False)
         if new == sqlglot.parse_one(sql, read=DIALECT).sql(dialect=DIALECT, comments=False):

@@ -40,6 +40,22 @@ def show(r: QueryResponse, max_rows: int = 15) -> None:
     if r.columns:
         print(f"\n{r.row_count} row(s){' (truncated at ' + str(r.row_cap) + ')' if r.truncated else ''}:")
         print(r.frame.head(max_rows).to_string(index=False))
+    if r.sanity:
+        sa = r.sanity
+        print(f"\nresult checks: {sa.status}   ran {sa.checks_run}, passed {sa.passed}, flagged {sa.flagged}, "
+              f"skipped {sa.skipped}" + (f"   pass rate {sa.pass_rate}" if sa.pass_rate is not None else ""))
+        for f in sa.findings:
+            print(f"  {f.kind}: {f.message}")
+    if r.agreement and r.agreement.status != "skipped":
+        ag = r.agreement
+        print(f"\nsecond query: {ag.status}   ({ag.trigger})" + ("   SAME MODEL" if ag.same_model else f"   model {ag.alt_model}")
+              + ("   same structure" if ag.same_structure else ""))
+        if ag.alt_sql:
+            print("  " + ag.alt_sql.replace("\n", "\n  "))
+        if ag.description or ag.reason:
+            print(f"  {ag.description or ag.reason}")
+        if ag.alt_rows:
+            print(f"  its result: {ag.alt_rows[:5]}")
     if r.verification:
         v = r.verification
         print(f"\nverification: {v.status}" + (f" (similarity {v.similarity})" if v.similarity is not None else "")
@@ -55,7 +71,7 @@ def show(r: QueryResponse, max_rows: int = 15) -> None:
         print("\nplan (estimate):\n  " + r.plan_text.replace("\n", "\n  "))
     t = r.timings
     print(f"\ntimings ms: generation {t.generation_ms}  guardrail {t.guardrail_ms}  "
-          f"execution {t.execution_ms}  verification {t.verification_ms}  total {t.total_ms}")
+          f"execution {t.execution_ms}  sanity {t.sanity_ms}  verification {t.verification_ms}  second query {t.validation_ms}  total {t.total_ms}")
 
 
 def main() -> None:

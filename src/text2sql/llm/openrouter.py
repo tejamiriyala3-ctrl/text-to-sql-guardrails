@@ -85,11 +85,15 @@ class OpenRouterLLM:
         )
 
     # ------------------------------------------------------------------ public
-    def complete(self, *, purpose: str, system: str, user: str, schema: type[T]) -> LLMResult[T]:
+    def complete(self, *, purpose: str, system: str, user: str, schema: type[T],
+                 avoid_models: frozenset[str] = frozenset()) -> LLMResult[T]:
+        """`avoid_models` (Step 11): try every other model first and the avoided ones last. A cached
+        reply that an avoided model gave is treated as a miss, otherwise the preference would be
+        silently defeated by the cache (the cache key does not include the model)."""
         schema_json = schema.model_json_schema()
         key = cache_key(purpose, system, user, schema_json)
         hit = self.cache.get(key)
-        if hit is not None:
+        if hit is not None and hit.get("model") not in avoid_models:
             try:
                 value = schema.model_validate(hit["value"])
                 return LLMResult(value=value, model=hit["model"], cached=True)
@@ -98,7 +102,8 @@ class OpenRouterLLM:
 
         attempts: list[Attempt] = []
         consecutive_429 = 0
-        for m in self.models:
+        chain = sorted(self.models, key=lambda m: m.id in avoid_models) if avoid_models else self.models  # stable
+        for m in chain:
             try:
                 text, served_by = self._call(m, system, user, schema, schema_json)
             except openai.AuthenticationError as exc:

@@ -30,6 +30,8 @@ from text2sql.generation import SQLGenerator
 from text2sql.guardrails import AuditLog, Guardrail
 from text2sql.llm.base import LLMError
 from text2sql.sandbox import SandboxSettings, verify_sandbox
+from text2sql.sanity import SanityReport
+from text2sql.validation.models import AgreementReport
 from text2sql.verification import VerificationResult
 
 log = logging.getLogger(__name__)
@@ -44,9 +46,9 @@ class PipelineConfig:
 class QueryPipeline:
     def __init__(self, generator: SQLGenerator, guardrail: Guardrail, reader: Engine,
                  config: PipelineConfig | None = None, audit: AuditLog | None = None,
-                 sandbox: SandboxSettings | None = None, verifier=None):
+                 sandbox: SandboxSettings | None = None, verifier=None, sanity=None, validator=None):
         seen: set[int] = set()
-        for eng in (reader, guardrail.engine, generator.engine):
+        for eng in (reader, guardrail.engine, generator.engine, getattr(validator, "reader", None)):
             if eng is not None and id(eng) not in seen:
                 seen.add(id(eng))
                 verify_sandbox(eng)
@@ -55,6 +57,8 @@ class QueryPipeline:
         self.audit = audit or AuditLog(self.config.audit_log)
         self.sandbox = sandbox
         self.verifier = verifier  # Step 9; optional so the pipeline works (and is tested) without it
+        self.sanity = sanity      # Step 10; same
+        self.validator = validator  # Step 11; same
 
     # ------------------------------------------------------------------ public
     def run(self, question: str, *, already_clarified: bool = False) -> QueryResponse:
@@ -147,10 +151,54 @@ class QueryPipeline:
             if ex.truncated:
                 d.warnings.append(f"Only the first {cap} rows are shown; more rows matched.")
             d.explanation, d.assumptions = gen.explanation, gen.assumptions
+            if self.sanity is not None:
+                self._sanity(d, decision.sql_out, ex)
             if self.verifier is not None:
                 self._verify(d, gen)
+            if self.validator is not None:
+                self._validate(d, gen, decision.sql_out, ex)
             return d.finish("ok", f"{ex.row_count} row(s)" + (" (truncated)" if ex.truncated else ""))
 
+
+    def _sanity(self, d: "_Draft", sql: str, ex) -> None:
+        """Step 10 signal: checks the RESULT of the SQL that actually ran. No LLM, no database access.
+        Can never change the outcome or raise; a crash is reported as 'not checked'."""
+        try:
+            report = d.timed("sanity_ms", lambda: self.sanity.check(
+                sql, ex.frame, row_count=ex.row_count, truncated=ex.truncated))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("sanity checks crashed (request %s)", d.request_id)
+            report = SanityReport(error=f"{type(exc).__name__}")
+        d.sanity = report
+        if report.error:
+            d.warnings.append("The result could not be checked for plausibility.")
+        for f in report.findings:
+            d.warnings.append(("Result looks impossible: " if f.kind == "impossible" else "Check this result: ") + f.message)
+
+    def _validate(self, d: "_Draft", gen, sql_out: str, ex) -> None:
+        """Step 11 signal: an independent second query, only when the trigger rule says it is worth
+        the extra LLM calls. Never changes the outcome or the primary fields, never raises: any
+        failure is reported as 'not_compared', which is not agreement."""
+        try:
+            reason = self.validator.should_run(gen.sql, d.verification, d.sanity)
+            if reason is None:
+                d.agreement = AgreementReport(status="skipped", reason="simple query: a second query was not worth its cost")
+                return
+            report = d.timed("validation_ms", lambda: self.validator.validate(
+                d.question, primary=gen, primary_sql_out=sql_out, primary_result=ex,
+                request_id=d.request_id, trigger=reason))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("multi-query validation crashed (request %s)", d.request_id)
+            report = AgreementReport(status="not_compared", reason=f"validation failed ({type(exc).__name__})")
+        d.agreement = report
+        d.llm_calls += report.llm_calls
+        if report.status == "diverge":
+            d.warnings.append("A second, independently written query returned a different result: "
+                              + report.description + ". Its result is in the response (agreement.alt_rows).")
+        elif report.status == "partial":
+            d.warnings.append("A second query agrees except where values tie: " + report.description)
+        elif report.status == "not_compared" and report.trigger:
+            d.warnings.append("A second query could not be compared: " + report.reason)
 
     def _verify(self, d: "_Draft", gen) -> None:
         """Step 9 signal. Runs only for queries that executed, verifies the MODEL's SQL (not the
@@ -192,8 +240,10 @@ class _Draft:
         self.clarification: list = []
         self.error: ErrorInfo | None = None
         self.verification: VerificationResult | None = None
+        self.sanity: SanityReport | None = None
+        self.agreement: AgreementReport | None = None
         self.timings = {"generation_ms": 0.0, "guardrail_ms": 0.0, "execution_ms": 0.0,
-                        "verification_ms": 0.0, "total_ms": 0.0}
+                        "sanity_ms": 0.0, "verification_ms": 0.0, "validation_ms": 0.0, "total_ms": 0.0}
         self.internal_error_type: str | None = None
 
     def timed(self, key: str, fn):
@@ -227,6 +277,7 @@ class _Draft:
             plan=self.plan, plan_text=render_plan(self.plan_tree), plan_tree=self.plan_tree,
             warnings=self.warnings, blocked_reasons=self.blocked_reasons,
             clarification=self.clarification, error=self.error, verification=self.verification,
+            sanity=self.sanity, agreement=self.agreement,
             timings=Timings(**{k: round(v, 1) for k, v in self.timings.items()}),
             result_sha256=digest,
         )
@@ -249,16 +300,36 @@ class _Draft:
             "verification": ({"status": v.status, "similarity": v.similarity, "judge_used": v.judge_used,
                               "conflicts": v.conflicts, "models": v.models, "reason": v.reason}
                              if (v := r.verification) else None),
+            "sanity": ({"status": sa.status, "checks_run": sa.checks_run, "passed": sa.passed, "flagged": sa.flagged,
+                        "skipped": sa.skipped, "pass_rate": sa.pass_rate,
+                        "findings": [{"check": f.check, "kind": f.kind, "message": f.message} for f in sa.findings],
+                        "error": sa.error}
+                       if (sa := r.sanity) else None),
+            "agreement": ({"status": ag.status, "trigger": ag.trigger, "reason": ag.reason, "level": ag.level,
+                           "description": ag.description, "tie_risk": ag.tie_risk, "same_model": ag.same_model,
+                           "same_structure": ag.same_structure, "alt_model": ag.alt_model,
+                           "alt_sql": ag.alt_sql, "alt_row_count": ag.alt_row_count, "llm_calls": ag.llm_calls}
+                          if (ag := r.agreement) else None),
             "timings": r.timings.model_dump(),
         }
 
 
 def build_pipeline(reader: Engine, schema, llm, config: PipelineConfig | None = None,
-                   verify: bool = True) -> QueryPipeline:
+                   verify: bool = True, sanity: bool = True, validate: bool = True) -> QueryPipeline:
     """Standard wiring. Everything that touches generated SQL uses the READER engine."""
     from text2sql.generation import build_generator
+    from text2sql.sanity import build_sanity_checker
     from text2sql.verification import build_verifier
 
     generator = build_generator(reader, schema, llm)
     verifier = build_verifier(schema, llm) if verify else None
-    return QueryPipeline(generator, Guardrail(schema, reader), reader, config=config, verifier=verifier)
+    checker = build_sanity_checker(schema) if sanity else None
+    guardrail = Guardrail(schema, reader)
+    validator = None
+    if validate:
+        from text2sql.validation import AlternativeGenerator, MultiQueryValidator, load_validation_config
+        vcfg = load_validation_config()
+        validator = MultiQueryValidator(AlternativeGenerator(generator, vcfg.alternative), guardrail, reader,
+                                        sanity=checker, config=vcfg)
+    return QueryPipeline(generator, guardrail, reader, config=config, verifier=verifier, sanity=checker,
+                         validator=validator)
