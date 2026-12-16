@@ -128,6 +128,9 @@ def test_count_within_table(sc, sql, value, outcome_, kind):
     ("status = 'canceled'", "flag", "impossible"),              # invented value
     ("status = 'DELIVERED'", "flag", "impossible"),
     ("status IN ('delivered', 'shipped')", "flag", "suspicious"),
+    ("status IN ('delivered', 'Delivered')", "pass", None),        # both spellings covered: nothing is missed
+    ("status = 'delivered' OR status = 'Delivered'", "pass", None),
+    ("status IN ('delivered', 'Delivered', 'returned')", "flag", "suspicious"),   # 'Returned' is still missed
     ("status IN ('shipped', 'pending')", "pass", None),
     ("status ILIKE 'delivered'", "pass", None),
     ("status ILIKE 'shipped%'", "skip", None),                  # a pattern, not an equality

@@ -1,0 +1,35 @@
+# Step 12: confidence = a band (high / medium / low) built from the Step 9-11 signals by RULES, not a
+# weighted average. Each signal casts one vote; strong contradictions cap the band; "high" needs the
+# one signal that proved reliable. Every choice below was checked on a small labelled tuning set
+# (scripts/confidence_set.py); real calibration waits for the golden set and user feedback (Steps 15-17).
+version: 1
+
+# high needs the verification signal to be "aligned": it is the only one with 0 false alarms in
+# measurement and 23/24 detection. With it missing (quota out), the best band is "medium".
+verification_required_for_high: true
+
+# How a second-query DIVERGENCE votes. Measured both ways on the tuning set (journal, Step 12):
+#   contradicts          -> low at once            (2 of 11 correct answers marked low, 35 of 36 wrong marked low)
+#   weak_then_escalate   -> medium alone, low if any other signal also objects
+#                                                   (0 of 11 correct marked low, 33 of 36 wrong marked low)
+# A divergence alone cannot tell a wrong answer from an ambiguous question, so it does not get "low"
+# by itself; with a second objection it does.
+diverge: weak_then_escalate
+
+# Complex queries (the Step 11 trigger kinds) cannot be "high" unless a second query agreed.
+complex_requires_agreement: true
+
+# Schema coverage (tables the SQL used vs tables the question points at). INFORMATIONAL until it is
+# shown to separate right from wrong; set true to let an unexpected table count as a weak contradiction.
+coverage_votes: false
+
+# Needing a repair (a failed check or a database error) is a small downgrade.
+repair_penalty: true
+
+# Ordinal score: band base + support_step per supporting signal. It ranks answers; it is NOT a probability.
+score:
+  low: 0.10
+  medium: 0.40
+  high: 0.70
+  support_step: 0.05
+  max_supports: 4

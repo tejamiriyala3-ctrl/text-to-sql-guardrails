@@ -261,8 +261,23 @@ def _conditions(m: QueryModel) -> list[tuple[exp.Expression, bool]]:
     return out
 
 
+def _filtered_literals(c: Ctx) -> dict[tuple[str, str], set[str]]:
+    """Every string each column is compared with, anywhere in the query. `status IN ('delivered',
+    'Delivered')`, or the two OR-ed, covers both spellings, so neither one "misses" the other."""
+    out: dict[tuple[str, str], set[str]] = {}
+    for node in c.model.root.find_all(exp.EQ, exp.In):
+        sides = [(node.this, node.expression), (node.expression, node.this)] if isinstance(node, exp.EQ) \
+            else [(node.this, e) for e in node.expressions]
+        for a, b in sides:
+            ref, lit = _colref(a, c.model), _lit(b) if b is not None else None
+            if ref and ref[2] is None and lit and lit[0] == "str":
+                out.setdefault((ref[0], ref[1]), set()).add(lit[1])
+    return out
+
+
 def filter_values_known(c: Ctx) -> CheckResult:
     name, findings, examined = "filter_values_known", [], False
+    covered = _filtered_literals(c)
     for cond, strict in _conditions(c.model):
         ref, lits = None, []
         if isinstance(cond, exp.EQ):
@@ -301,7 +316,8 @@ def filter_values_known(c: Ctx) -> CheckResult:
                             (f" (it contains {', '.join(repr(v) for v in variants)}; compare with lower())" if variants
                              else f"; its values are: {', '.join(sorted(known))}")))
             else:
-                variants = sorted(k for k in known if k != lit and k.lower() == lit.lower())
+                variants = sorted(k for k in known if k != lit and k.lower() == lit.lower()
+                                  and k not in covered.get((table, column), set()))
                 if variants:
                     findings.append(Finding(check=name, kind="suspicious", evidence={"literal": lit, "variants": variants},
                         message=f"{table}.{column} = '{lit}' is case-sensitive, but the column also contains "

@@ -7,6 +7,7 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field
 
 from text2sql.ambiguity.models import InterpretationOption
+from text2sql.confidence.models import ConfidenceReport
 from text2sql.sanity.models import SanityReport
 from text2sql.validation.models import AgreementReport
 from text2sql.verification.models import VerificationResult
@@ -67,6 +68,7 @@ class QueryResponse(BaseModel):
     message: str = ""
 
     # what ran
+    source: Literal["model", "user"] = "model"   # "user": a person edited the SQL (Step 14); no generation, never 'high'
     sql_generated: str | None = None   # what the model wrote (after the Step 5 checks)
     sql_executed: str | None = None    # the guardrail's rewritten SQL: the only text that ran
     explanation: str | None = None
@@ -96,6 +98,7 @@ class QueryResponse(BaseModel):
     verification: VerificationResult | None = None   # Step 9: does the SQL answer the question?
     sanity: SanityReport | None = None               # Step 10: does the result make sense?
     agreement: AgreementReport | None = None         # Step 11: does an independent second query agree?
+    confidence: ConfidenceReport | None = None       # Step 12: how far to trust this result (ok outcomes only)
     error: ErrorInfo | None = None
 
     timings: Timings = Timings()

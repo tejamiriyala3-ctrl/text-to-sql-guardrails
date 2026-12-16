@@ -146,14 +146,15 @@ class SQLGenerator:
         return checks, analysis
 
 
-def build_generator(engine: Engine, schema: SchemaInfo, llm: LLM) -> SQLGenerator:
-    """Standard wiring: generation prompt WITH few-shot examples; triage gate in front."""
+def build_generator(engine: Engine, schema: SchemaInfo, llm: LLM, prompt_config=None) -> SQLGenerator:
+    """Standard wiring: generation prompt WITH few-shot examples; triage gate in front.
+    `prompt_config` (Step 17) lets an ablation switch prompt sections, e.g. include_casing_rule."""
     from text2sql.ambiguity import build_gate
     from text2sql.prompt import load_examples, load_semantic_layer
     from text2sql.retrieval import SchemaFilter, default_embedder
 
     layer = load_semantic_layer("config/semantic_layer.yaml")
-    builder = PromptBuilder(schema, layer, load_examples("config/few_shot_examples.yaml"))
+    builder = PromptBuilder(schema, layer, load_examples("config/few_shot_examples.yaml"), prompt_config)
     flt = SchemaFilter(schema, layer, default_embedder(), builder=builder)
     gate = build_gate(engine, schema, llm)
     return SQLGenerator(llm, builder, engine, schema, schema_filter=flt, gate=gate)

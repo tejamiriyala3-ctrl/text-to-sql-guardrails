@@ -110,6 +110,14 @@ class FakeLLM:
                          attempts=[Attempt(self.model, "fake", "ok")])
 
 
+class UnconfiguredLLM:
+    """Stands in when no API key is set: the service still starts, edited SQL, history and the schema work, and a
+    question gets the typed outcome `llm_unavailable` that says what is missing."""
+
+    def complete(self, **kwargs: Any) -> LLMResult:
+        raise LLMAuthError("No OpenRouter key is configured: set OPENROUTER_API_KEY to ask questions in English")
+
+
 class AvoidingLLM:
     """Wraps an LLM so every call asks it to prefer models OTHER than `avoid_models` (Step 11: the
     second, independent SQL candidate should come from a different model than the first when the

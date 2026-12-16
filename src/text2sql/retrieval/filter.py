@@ -121,14 +121,11 @@ class SchemaFilter:
         return entries
 
     # ------------------------------------------------------------------ public
-    def select(self, question: str) -> TableSelection:
-        mode = self.config.mode
-        if mode == "never":
-            return self._full(mode, filtered=False)
-
-        # Scoring always runs in auto/always mode, even when the full schema will be sent:
-        # the low_confidence / best_score signal is useful downstream (Step 4: "is this
-        # question even about this database?") and costs one query embedding.
+    def evidence(self, question: str) -> tuple[dict[str, list[str]], dict[str, float], list[str], float]:
+        """Why each table looks relevant to the question: (reasons, semantic scores, tables ranked
+        best first, best score). Independent of mode and of whether the full schema fits, so
+        later steps (Step 12 schema coverage) can ask "which tables does this question point at?"
+        without re-deriving it. `select` is built on it and behaves exactly as before."""
         reasons: dict[str, list[str]] = defaultdict(list)
 
         # 1. Lexical: exact mentions of table names, distinctive columns, sample values.
@@ -155,6 +152,17 @@ class SchemaFilter:
                 reasons[table].append(f"semantic: top-{self.config.top_k} ({scores[table]:.3f})")
             elif scores[table] >= best - self.config.relative_margin:
                 reasons[table].append(f"semantic: within margin ({scores[table]:.3f})")
+        return reasons, scores, ranked, best
+
+    def select(self, question: str) -> TableSelection:
+        mode = self.config.mode
+        if mode == "never":
+            return self._full(mode, filtered=False)
+
+        # Scoring always runs in auto/always mode, even when the full schema will be sent:
+        # the low_confidence / best_score signal is useful downstream (Step 4: "is this
+        # question even about this database?") and costs one query embedding.
+        reasons, scores, ranked, best = self.evidence(question)
 
         # 4. Off-topic guard: no exact evidence and weak similarity -> don't guess a subset.
         exact_evidence = any(

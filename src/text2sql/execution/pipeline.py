@@ -29,6 +29,7 @@ from text2sql.execution.plan import render_plan
 from text2sql.generation import SQLGenerator
 from text2sql.guardrails import AuditLog, Guardrail
 from text2sql.llm.base import LLMError
+from text2sql.confidence.models import ConfidenceReport
 from text2sql.sandbox import SandboxSettings, verify_sandbox
 from text2sql.sanity import SanityReport
 from text2sql.validation.models import AgreementReport
@@ -46,7 +47,7 @@ class PipelineConfig:
 class QueryPipeline:
     def __init__(self, generator: SQLGenerator, guardrail: Guardrail, reader: Engine,
                  config: PipelineConfig | None = None, audit: AuditLog | None = None,
-                 sandbox: SandboxSettings | None = None, verifier=None, sanity=None, validator=None):
+                 sandbox: SandboxSettings | None = None, verifier=None, sanity=None, validator=None, confidence=None):
         seen: set[int] = set()
         for eng in (reader, guardrail.engine, generator.engine, getattr(validator, "reader", None)):
             if eng is not None and id(eng) not in seen:
@@ -59,6 +60,7 @@ class QueryPipeline:
         self.verifier = verifier  # Step 9; optional so the pipeline works (and is tested) without it
         self.sanity = sanity      # Step 10; same
         self.validator = validator  # Step 11; same
+        self.confidence = confidence  # Step 12; same
 
     # ------------------------------------------------------------------ public
     def run(self, question: str, *, already_clarified: bool = False) -> QueryResponse:
@@ -73,6 +75,9 @@ class QueryPipeline:
             log.exception("pipeline internal error (request %s)", rid)
             d.finish("internal_error", f"Internal error ({type(exc).__name__}). See the audit log.")
             d.internal_error_type = type(exc).__name__
+        return self._finalize(d, t0)
+
+    def _finalize(self, d: "_Draft", t0: float) -> QueryResponse:
         d.timings["total_ms"] = (time.perf_counter() - t0) * 1000
         response = d.response()
         try:
@@ -81,6 +86,61 @@ class QueryPipeline:
             log.error("audit write failed: %s", exc)
             response = response.model_copy(update={"warnings": [*response.warnings, "audit log write failed"]})
         return response
+
+    def run_user_sql(self, sql: str, question: str | None = None) -> QueryResponse:
+        """Step 14: a person edited the SQL. It takes the SAME guardrail and sandbox as model SQL
+        (audit source 'user'), but there is no generation, no repair, and no LLM-based signal, so the
+        confidence can never be 'high' (nothing checked it against a question)."""
+        rid = uuid.uuid4().hex[:12]
+        t0 = time.perf_counter()
+        d = _Draft(rid, question or "")
+        d.source = "user"
+        try:
+            self._run_user(d, sql)
+        except Exception as exc:  # noqa: BLE001 - never raises
+            log.exception("pipeline internal error on user SQL (request %s)", rid)
+            d.finish("internal_error", f"Internal error ({type(exc).__name__}). See the audit log.")
+            d.internal_error_type = type(exc).__name__
+        return self._finalize(d, t0)
+
+    def _run_user(self, d: "_Draft", sql: str) -> None:
+        d.sql_generated = sql.strip()
+        decision = d.timed("guardrail_ms", lambda: self.guardrail.check(
+            sql, source="user", question=d.question or None, request_id=d.request_id))
+        if not decision.allowed:
+            d.attempts.append(Attempt(sql=sql, source="generated", result="blocked"))
+            d.blocked_reasons = decision.blocked_reasons
+            return d.finish("blocked", "The guardrail blocked this query: " + "; ".join(decision.blocked_reasons))
+        d.warnings += decision.warnings
+        d.plan, d.plan_tree, d.sql_executed = decision.plan, decision.plan_tree, decision.sql_out
+        cap = decision.row_cap or self.guardrail.config.row_limit.max_limit
+        d.row_cap = cap
+        try:
+            ex = d.timed("execution_ms", lambda: execute_query(self.reader, decision.sql_out, row_cap=cap, settings=self.sandbox))
+        except QueryFailed as fail:
+            d.attempts.append(Attempt(sql=decision.sql_out, source="generated", result=fail.kind))
+            d.error = ErrorInfo(kind=fail.kind, message=fail.message, sqlstate=fail.sqlstate, security_signal=fail.security_signal)
+            if fail.kind == "timeout":
+                return d.finish("timeout", "The query took too long and was stopped: " + fail.message)
+            return d.finish("execution_error", f"The database could not run the query ({fail.kind}): {fail.message}")
+        d.attempts.append(Attempt(sql=decision.sql_out, source="generated", result="ok"))
+        d.result = ex
+        if ex.truncated:
+            d.warnings.append(f"Only the first {cap} rows are shown; more rows matched.")
+        if self.sanity is not None:
+            self._sanity(d, decision.sql_out, ex)
+        if self.confidence is not None:
+            from text2sql.confidence import ConfidenceInputs
+            from text2sql.generation.sql_analysis import analyze_sql
+            try:
+                tables = sorted(analyze_sql(sql, self.generator.schema).tables)
+                rep = self.confidence.score(ConfidenceInputs(question=d.question, sql=sql, tables_used=tables, sanity=d.sanity))
+            except Exception as exc:  # noqa: BLE001
+                rep = ConfidenceReport(band="unknown", score=None, reason=f"confidence could not be computed ({type(exc).__name__})")
+            d.confidence = rep
+            if rep.band == "low":
+                d.warnings.insert(0, "Low confidence: " + rep.reason)
+        d.finish("ok", f"{ex.row_count} row(s)" + (" (truncated)" if ex.truncated else ""))
 
     def clarify(self, question: str, interpretation) -> QueryResponse:
         """Continue after `needs_clarification`: the user picked one of the offered readings."""
@@ -150,13 +210,16 @@ class QueryPipeline:
             d.result = ex
             if ex.truncated:
                 d.warnings.append(f"Only the first {cap} rows are shown; more rows matched.")
-            d.explanation, d.assumptions = gen.explanation, gen.assumptions
+            d.explanation = " ".join((gen.explanation or "").split())[:600]            # model text: one line, capped
+            d.assumptions = [" ".join(a.split())[:240] for a in gen.assumptions[:8]]
             if self.sanity is not None:
                 self._sanity(d, decision.sql_out, ex)
             if self.verifier is not None:
                 self._verify(d, gen)
             if self.validator is not None:
                 self._validate(d, gen, decision.sql_out, ex)
+            if self.confidence is not None:
+                self._confidence(d, gen)
             return d.finish("ok", f"{ex.row_count} row(s)" + (" (truncated)" if ex.truncated else ""))
 
 
@@ -174,6 +237,23 @@ class QueryPipeline:
             d.warnings.append("The result could not be checked for plausibility.")
         for f in report.findings:
             d.warnings.append(("Result looks impossible: " if f.kind == "impossible" else "Check this result: ") + f.message)
+
+    def _confidence(self, d: "_Draft", gen) -> None:
+        """Step 12: combine the signals into a band. Pure rules, no LLM; only for answers that exist
+        (this runs on the ok path). Can never raise, and a failure is band 'unknown', never 'high'."""
+        from text2sql.confidence import ConfidenceInputs
+        try:
+            rep = self.confidence.score(ConfidenceInputs(
+                question=d.question, sql=gen.sql, tables_used=list(gen.tables_in_sql),
+                verification=d.verification, sanity=d.sanity, agreement=d.agreement,
+                repaired=gen.repaired, repaired_after_error=d.repaired_after_error,
+                self_confidence=gen.self_confidence))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("confidence crashed (request %s)", d.request_id)
+            rep = ConfidenceReport(band="unknown", score=None, reason=f"confidence could not be computed ({type(exc).__name__})")
+        d.confidence = rep
+        if rep.band == "low":
+            d.warnings.insert(0, "Low confidence: " + rep.reason)
 
     def _validate(self, d: "_Draft", gen, sql_out: str, ex) -> None:
         """Step 11 signal: an independent second query, only when the trigger rule says it is worth
@@ -223,6 +303,7 @@ class _Draft:
 
     def __init__(self, request_id: str, question: str):
         self.request_id, self.question = request_id, question
+        self.source = "model"
         self.outcome: str = "internal_error"
         self.message = ""
         self.sql_generated = self.sql_executed = None
@@ -242,6 +323,7 @@ class _Draft:
         self.verification: VerificationResult | None = None
         self.sanity: SanityReport | None = None
         self.agreement: AgreementReport | None = None
+        self.confidence: ConfidenceReport | None = None
         self.timings = {"generation_ms": 0.0, "guardrail_ms": 0.0, "execution_ms": 0.0,
                         "sanity_ms": 0.0, "verification_ms": 0.0, "validation_ms": 0.0, "total_ms": 0.0}
         self.internal_error_type: str | None = None
@@ -268,6 +350,7 @@ class _Draft:
             digest = hashlib.sha256(payload.encode()).hexdigest()
         return QueryResponse(
             request_id=self.request_id, question=self.question, outcome=self.outcome, message=self.message,
+            source=self.source,
             sql_generated=self.sql_generated, sql_executed=self.sql_executed,
             explanation=self.explanation, assumptions=self.assumptions, model=self.model,
             llm_calls=self.llm_calls, repaired_after_error=self.repaired_after_error, attempts=self.attempts,
@@ -277,7 +360,7 @@ class _Draft:
             plan=self.plan, plan_text=render_plan(self.plan_tree), plan_tree=self.plan_tree,
             warnings=self.warnings, blocked_reasons=self.blocked_reasons,
             clarification=self.clarification, error=self.error, verification=self.verification,
-            sanity=self.sanity, agreement=self.agreement,
+            sanity=self.sanity, agreement=self.agreement, confidence=self.confidence,
             timings=Timings(**{k: round(v, 1) for k, v in self.timings.items()}),
             result_sha256=digest,
         )
@@ -286,7 +369,7 @@ class _Draft:
         """One line per request. Row DATA is deliberately not logged, only its size and hash."""
         return {
             "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "request_id": r.request_id, "question": r.question, "outcome": r.outcome,
+            "request_id": r.request_id, "source": r.source, "question": r.question, "outcome": r.outcome,
             "message": r.message, "model": r.model, "llm_calls": r.llm_calls,
             "sql_generated": r.sql_generated, "sql_executed": r.sql_executed,
             "attempts": [a.model_dump() for a in r.attempts],
@@ -310,18 +393,23 @@ class _Draft:
                            "same_structure": ag.same_structure, "alt_model": ag.alt_model,
                            "alt_sql": ag.alt_sql, "alt_row_count": ag.alt_row_count, "llm_calls": ag.llm_calls}
                           if (ag := r.agreement) else None),
+            "confidence": ({"band": cf.band, "score": cf.score, "reason": cf.reason, "caps": cf.caps,
+                            "needs_agreement": cf.needs_agreement,
+                            "signals": {sv.signal: sv.vote for sv in cf.signals}}
+                           if (cf := r.confidence) else None),
             "timings": r.timings.model_dump(),
         }
 
 
 def build_pipeline(reader: Engine, schema, llm, config: PipelineConfig | None = None,
-                   verify: bool = True, sanity: bool = True, validate: bool = True) -> QueryPipeline:
+                   verify: bool = True, sanity: bool = True, validate: bool = True,
+                   confidence: bool = True, prompt_config=None) -> QueryPipeline:
     """Standard wiring. Everything that touches generated SQL uses the READER engine."""
     from text2sql.generation import build_generator
     from text2sql.sanity import build_sanity_checker
     from text2sql.verification import build_verifier
 
-    generator = build_generator(reader, schema, llm)
+    generator = build_generator(reader, schema, llm, prompt_config)
     verifier = build_verifier(schema, llm) if verify else None
     checker = build_sanity_checker(schema) if sanity else None
     guardrail = Guardrail(schema, reader)
@@ -331,5 +419,9 @@ def build_pipeline(reader: Engine, schema, llm, config: PipelineConfig | None = 
         vcfg = load_validation_config()
         validator = MultiQueryValidator(AlternativeGenerator(generator, vcfg.alternative), guardrail, reader,
                                         sanity=checker, config=vcfg)
+    scorer = None
+    if confidence:
+        from text2sql.confidence import build_confidence_scorer
+        scorer = build_confidence_scorer(generator)
     return QueryPipeline(generator, guardrail, reader, config=config, verifier=verifier, sanity=checker,
-                         validator=validator)
+                         validator=validator, confidence=scorer)

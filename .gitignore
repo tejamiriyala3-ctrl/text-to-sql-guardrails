@@ -1,4 +1,5 @@
 .env
+.env.stack
 .venv/
 __pycache__/
 *.egg-info/
@@ -8,3 +9,5 @@ schema.json
 Project_2_Text_to_SQL.docx
 .cache/
 logs/
+eval_runs/
+data/

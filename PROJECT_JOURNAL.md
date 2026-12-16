@@ -183,21 +183,21 @@ Tick a step only when its section (explain + build + quiz questions issued) is c
 - [x] Step 9 (Phase 3): SQL-to-question verification
 - [x] Step 10 (Phase 3): Result sanity checking
 - [x] Step 11 (Phase 3): Multi-query validation
-- [ ] Step 12 (Phase 3): Confidence scoring system
+- [x] Step 12 (Phase 3): Confidence scoring system
 
 **Phase 4: Query Interface**
-- [ ] Step 13 (Phase 4): Build the API endpoints
-- [ ] Step 14 (Phase 4): Create the frontend
-- [ ] Step 15 (Phase 4): Add the feedback loop
+- [x] Step 13 (Phase 4): Build the API endpoints
+- [x] Step 14 (Phase 4): Create the frontend
+- [x] Step 15 (Phase 4): Add the feedback loop
 
 **Phase 5: Evaluation Suite**
-- [ ] Step 16 (Phase 5): Create the golden query dataset
-- [ ] Step 17 (Phase 5): Run automated evals
-- [ ] Step 18 (Phase 5): Containerize and document
+- [x] Step 16 (Phase 5): Create the golden query dataset
+- [x] Step 17 (Phase 5): Run automated evals
+- [x] Step 18 (Phase 5): Containerize and document
 
 **Phase 6: Polish for Portfolio**
-- [ ] Step 19 (Phase 6): Demo script
-- [ ] Step 20 (Phase 6): README narrative
+- [x] Step 19 (Phase 6): Demo script
+- [x] Step 20 (Phase 6): README narrative
 
 ---
 
@@ -2500,6 +2500,573 @@ Auto-swapping the primary answer; an LLM judge choosing between candidates; a th
 
 - Steps 9, 10 and 11 are three different nets (meaning, limits, an independent answer); none claims correctness, and each has a measured blind spot.
 - The cost of the strongest net is paid only where the cheaper ones suggest it is needed.
+
+## Step 12 (Phase 3): Confidence scoring
+
+### Explanation (written 2026-12-11, before any code; short format: Why / How it works / Important steps / Key words / Tools)
+
+#### Why this step
+
+- Steps 9, 10 and 11 each put a report on the response, and nobody reads them together. They disagree often (verification "aligned" while the second query diverges), and missing signals are common (a quota outage turns verification to `unverified` and the second query to `not_compared`). A score that treats a missing check as a pass would rate the least-checked answers highest.
+- It is the number the API (Step 13) and the frontend (Step 14) show next to every result, and that the feedback loop (Step 15) later tests.
+
+#### How this step works
+
+A pure function takes the finished response's signals and returns a report: each signal casts one vote (supports, neutral, contradicts, missing); rules combine the votes into a band (high, medium, low) with a one-line reason and a per-signal breakdown; it is attached to the response and the audit log. No LLM, no database, no new quota.
+
+#### Important steps in this step
+
+Rules with vetoes instead of a weighted average (the spec's "combine signals into a single score" invites guessed weights that let four good signals hide one impossible finding); a missing signal is never a pass; show a band and the evidence, not a percentage (nothing is calibrated); syntax validity is a precondition, not a vote; schema coverage needs a real definition (from Step 3's retrieval evidence); the model's own `self_confidence` gets weight zero; the signals are correlated (the same free-model family), so agreement counted twice is not twice the evidence; measure the combination on labelled records (false-high and false-low rates). Defaults applied (the user gave no answer): a band plus breakdown, a display-only low band, schema coverage from retrieval scores.
+
+#### Key words to remember
+
+Evidence ledger; vote; veto; band versus calibrated probability; ordinal score; missing is not a pass; correlated signals; schema coverage; false-high and false-low rates; precondition.
+
+#### Tools used
+
+The existing signal models (Steps 5, 9, 10, 11); Step 3 retrieval evidence (fastembed); Pydantic 2; the Step 9-11 measurement results and mutation generator; pytest. No new dependencies; the combiner uses no LLM.
+
+### Build (completed 2026-12-15)
+
+**Result:** every `ok` answer now carries a confidence report: a band (`high`, `medium`, `low`; `unknown` only if computing it crashed), an ordinal score, a one-line reason, and the per-signal votes. The low band is display-only: a leading warning is added and the rows are still returned. **642 offline tests pass** (585 before, 57 new). Measured on a labelled tuning set: **0 of 11 correct answers marked low, 1 of 36 wrong answers marked high**.
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/confidence/scorer.py` | `votes_from` (one vote per signal), `combine` (the band rules), `ConfidenceScorer` (adds schema coverage, never raises) |
+| `src/text2sql/confidence/models.py` | `SignalVote`, `ConfidenceReport`, `CoverageInfo`, strict config (with a check that the score bands cannot overlap) |
+| `config/confidence.yaml` | Rule switches: divergence mapping, verification required for high, complex queries need agreement, coverage voting, repair penalty, score bases |
+| `scripts/confidence_set.py` | Two phases: live, resumable collection of every signal for every labelled answer; free offline evaluation through the same pure functions the pipeline calls |
+| `tests/test_confidence.py` | 57 tests |
+
+#### How it works
+
+- **Votes.** Verification: aligned is strong support, partial a weak contradiction, diverged a contradiction, unverified or absent is missing. Sanity: **clean is neutral, not support** (it flagged only 24 of 96 wrong answers, so silence says little), suspicious is a weak contradiction, impossible a contradiction. Agreement: an independent agreement is strong support; one from the same model or the same structure is weak support; top-N ties are weak support; `skipped` is neutral (the trigger judged the query simple), `not_compared` is missing (a check was attempted and failed); divergence is a weak contradiction that escalates. Repairs (a failed check or a database error) are a small downgrade. Syntax is a precondition. Coverage is informational.
+- **Band rules.** Any contradiction gives low. Otherwise any weak contradiction gives medium. Otherwise high only if verification is aligned (the one signal with no false alarms and 23 of 24 detection) and, for a complex query, a second query agreed; anything less is medium with the reason named.
+- **Divergence.** A divergence alone gives medium; with any second objection (sanity suspicious or impossible, verification partial or diverged, a repair) it gives low.
+- **Score.** Band base (low 0.10, medium 0.40, high 0.70) plus 0.05 per supporting signal (capped at four): ordinal, every high above every medium above every low. It ranks answers; it is not a probability, and the config rejects overlapping bands.
+- **Only `ok` outcomes get a confidence.** Blocked, error, timeout and clarification responses have none; a crash gives `unknown`, never `high`.
+- **Schema coverage.** The scorer asks Step 3's retrieval what the question points at (exact mentions, glossary, semantic top-k) and adds the bridge tables that connect them; a used table outside that set, and not a bridge for the other used tables, is "unexpected". A table the question names but the SQL does not read is "mentioned but unused".
+- **`self_confidence`** is recorded on the report and used for nothing.
+
+#### Measurement (`scripts/confidence_set.py`; a TUNING set, 12 questions, one author)
+
+51 records: 11 correct, 36 wrong (every broken copy whose result really differs, all 12 mutation kinds), 4 "questionable" (`signups-2024`: its reference counts soft-deleted customers, against the semantic-layer convention, so it is reported separately and counted as neither).
+
+| Divergence mapping | Correct answers: high / medium / low | Wrong answers: high / medium / low |
+|---|---|---|
+| `contradicts` (low at once) | 9 / 0 / 2 | 1 / 0 / 35 |
+| `weak_then_escalate` (shipped) | 9 / 2 / 0 | 1 / 2 / 33 |
+
+- **False-high: 1 of 36, in both variants.** `AVG(total_amount)` became `AVG(subtotal_amount)` for "average order value": verification said aligned (the Step 9 miss; "order value" is undefined in the semantic layer) and the query is single-table, so no second query ran. Reported, not tuned away.
+- **False-low:** the two correct references that went low under `contradicts` were the two where the second query read the question differently (`lowest-rated-products`: active products only; `units-sold-2024`: stock movements). Under the shipped mapping they are medium.
+- **The 2 wrong answers that stay medium** are wrong-join-key queries that Step 9 called aligned and only the second query contradicted: indistinguishable from the 2 correct references that diverged by interpretation. Neither mapping can separate them.
+- **By kind (shipped):** year_shift 7 of 7 low; fanout_join 6 of 6; flip_order 4 of 4; swap_agg 4 of 4; drop_filter 4 of 4; change_limit 3 of 3; change_literal 2 of 2; drop_distinct 1 of 1; wrong_join_key 1 low and 2 medium; swap_column 1 low and 1 high.
+- **Schema coverage:** 0 of 11 correct answers have an unexpected table; 3 of 36 wrong ones do (3 of 6 fan-out joins: `inventory_movements`, `payments`). Every one of them was already low through other signals, and switching coverage voting on changed no band, so it ships as informational (shown in the breakdown, no vote).
+- **If every LLM signal is unavailable (quota out):** the best any answer can reach is medium. 46 of 51 are medium and 5 are low (the sanity vetoes); none is high.
+- **`self_confidence`, anecdotal only** (no right/wrong labels exist for generated queries): across 19 cached generations it ranges 0.80 to 1.00, with 8 of 19 exactly 1.0 and 15 of 19 at 0.95 or more. It is flat and high, which is consistent with weight zero.
+
+#### Why each design choice
+
+- **Rules, not a weighted average:** the weights would be guesses, and an average lets four good signals hide an impossible finding. A veto cannot be outvoted (tested exhaustively).
+- **Verification is required for high:** it is the only signal with zero false alarms and strong detection. With it missing the answer is medium and says why.
+- **Divergence shipped as weak-then-escalate:** divergence has high recall (25 of 25 earlier) but it also fired on 3 of 12 correct references because of ambiguity; on this set the escalating variant removes the false lows and keeps all but 2 wrong answers at low, none at high. With 11 correct answers this is a tie-break, not a proof.
+- **`skipped` neutral, `not_compared` missing:** if skipped capped the band, no single-table question could ever be high.
+
+#### What I found while building (honest notes)
+
+1. **A test caught a bug in my coverage rule.** I computed bridge tables over the pointed-at tables plus the used tables, but a used table is not a "bridge" of a set that already contains it, so `orders` was called unexpected for "Which customers received refunds?" (which names customers and refunds, with orders connecting them). It now takes bridges of the pointed-at set alone, and a separate rule exempts a used table that connects the other used tables (isolated with a stub graph in its own test, because the real data never separated the two rules).
+2. **The tuning data moved a default.** I shipped `contradicts` first (as the rules were written) and switched to `weak_then_escalate` after seeing 2 of 11 correct answers marked low. That is tuning on a small set; the journal records both so the switch is visible.
+3. **The strongest layer is also the one the band leans on.** 35 of the 36 wrong answers were low because verification and the second query both objected; with the LLM signals gone only the sanity vetoes remain. The band is honest about that (medium, never high), but it is not robust to losing the LLM.
+4. **Mutation checks: 20 of 20 caught** (one of my mutations was an invalid no-op and was dropped, and two initially survived and were closed with tests): a missing verification counted as support, a veto ignored, weak contradictions ignored, a clean sanity report counted as support, verification not required for high, complex queries needing no second query, a failed second query read as neutral, the score ignoring the band, a crash becoming high, repairs not penalised, divergence ignoring its config, impossible treated like suspicious, coverage voting ignoring its switch, top-N ties no longer counted, both bridge exemptions removed, the low warning not shown, divergence never escalating, same-model agreement counted as strong, complexity ignored.
+5. **The exhaustive checks cover the whole state space, not a sample:** 768 states (verification x sanity x agreement x repairs x coverage x simple/complex), 2,560 single-step worsenings, for both divergence mappings: worsening any one signal never raises the band or the score, and every high score is above every medium above every low.
+
+#### Revision notes (earlier code changed in Step 12)
+
+- **Step 3 (retrieval):** `SchemaFilter.evidence()` is extracted from `select()` so later steps can ask which tables a question points at; `select()` behaves exactly as before (the Step 3 tests pass unchanged).
+- **Step 8 (pipeline):** `QueryResponse.confidence`; `QueryPipeline(..., confidence=None)` (optional, so earlier tests are unchanged); the audit line gained a `confidence` summary; `build_pipeline(confidence=True)`; `scripts/ask.py` prints the confidence line first. A low band inserts a leading "Low confidence: ..." warning.
+- No change to Steps 9-11; no dependency changes.
+
+#### What was deliberately left out
+
+Calibration against real outcomes (the golden set, Step 16, and user feedback, Step 15); a percentage display; learned weights; using `self_confidence`; coverage voting (measured, no effect); hiding rows on a low band; a confidence for non-answers.
+
+#### Key Takeaways (build)
+
+- A confidence signal should be built from rules whose failure modes are visible: a veto cannot be outvoted, and a missing check is never a pass.
+- Silence is not evidence: a clean sanity report adds nothing, because sanity misses most wrong answers.
+- Tuning on a small set can pick between two defensible rules but cannot calibrate; record both so the choice is auditable.
+- The honest ceiling matters: with the LLM signals gone nothing can be high.
+
+### Quiz (issued 2026-12-15)
+
+1. **(Scenario)** The free quota runs out in the middle of a session. For a join query, verification comes back `unverified`, the second query is `not_compared`, and the sanity checks are clean. What band does the answer get, and why can no answer reach `high` in this state? What would the user see (reason, evidence breakdown), and where could a `low` still come from?
+2. **(Scenario)** For "How many units were sold in 2024?" the first query reads order items and the second reads stock movements, so they diverge, while verification says aligned and sanity is clean. What band results under each divergence mapping (`contradicts` and `weak_then_escalate`)? What did the measurement show about the trade-off between them, why can the system not tell this case from a wrong join key that only the second query caught, and how should the interface present a medium band caused by a divergence?
+3. **(Conceptual)** Why rules with vetoes instead of a weighted average? Why is a clean sanity report neutral and not support, and why is `skipped` agreement neutral while `not_compared` is missing? Why is the score ordinal and not a probability, and what is needed to calibrate it? The one false-high found was `AVG(subtotal_amount)` for "average order value": why did no signal catch it, and what change would?
+
+*Answers: done externally by the user.*
+
+#### Key Takeaways (Step 12 overall)
+
+- Steps 9-12 form the hallucination-detection layer: meaning (9), limits (10), an independent answer (11), and one place that weighs them without hiding what is missing (12).
+- Every signal has a measured blind spot, and the confidence band says which evidence it rests on instead of claiming certainty.
+
+## Phase 4 (Steps 13-15): the query interface
+
+*Steps 13-20 were requested together ("finish phase 4, 5, 6"), so there was no separate `explain step N`. Each step's five-part explanation below was written at build time, and the defaults for the three open decisions were applied and are recorded here: **D4 = Streamlit** (already installed; React would add a JavaScript toolchain), **D8 = no accounts** (an opaque client-chosen session id; optional API key), **D9 = golden questions are disjoint from every prompt example and tuning set, enforced by a test**. The revenue order-status decision is still open; nothing in the golden set depends on it.*
+
+## Step 13 (Phase 4): API endpoints
+
+### Explanation (written at build time)
+
+#### Why this step
+The pipeline is a Python object. A product needs a contract other programs and a browser can call, with sessions, history, an error model and a schema endpoint, and without handing the web layer database credentials.
+
+#### How this step works
+FastAPI wraps `QueryPipeline`. `POST /v1/query` takes a question (or a clarification choice) and returns the SQL, rows, confidence and warnings; `POST /v1/sql` runs edited SQL; `GET /v1/schema`, `GET /v1/history[/{id}]`, `POST /v1/feedback`, `GET /healthz`. A `X-Session-Id` header scopes history. Every typed pipeline outcome (blocked, timeout, needs_clarification...) is HTTP 200 with the outcome in the body.
+
+#### Important steps in this step
+Serialise pipeline calls with a lock (the LLM client's throttle and timeout-pool swap are shared state); never give the API the owner credentials (a schema snapshot file is written by a setup job); the clarification round trip must take the question and the chosen reading from the server's own record, never from the client; edited SQL needs the same guardrail and sandbox as model SQL; one session must never read another's history.
+
+#### Key words to remember
+Session id; typed outcome; snapshot; serialised access; server-side clarification; fail closed.
+
+#### Tools used
+FastAPI, Pydantic 2, uvicorn, SQLite (standard library) for history and feedback, FastAPI's TestClient for tests.
+
+### Build (completed 2026-12-16)
+
+**Result:** a working HTTP API over the full pipeline. **38 API/feedback tests pass.** All 60 adversarial queries were sent through the edit endpoint: every one was refused and a before/after fingerprint of every table showed no change.
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/api/app.py` | The FastAPI app: six endpoints, auth, session validation, serialisation lock, eager startup |
+| `src/text2sql/api/store.py` | SQLite history and feedback store; every read takes the session id |
+| `src/text2sql/api/services.py` | Production wiring from the environment (reader credentials only, schema from a snapshot file) |
+| `src/text2sql/api/models.py` | Strict request models (question length 1-1000, session id pattern, choice bounds) |
+| `QueryPipeline.run_user_sql` | New: the edited-SQL path (same guardrail and sandbox, audit source `user`, no LLM, never `high`) |
+
+#### How it works
+- **Outcomes are 200, malformed input is 4xx.** A blocked query is an answer. 422 for bad requests, 401 for a missing API key (when `API_KEY` is set), 404 for another session's id (not 403, so ids cannot be probed), 409 for clarifying a query that asked nothing, 503 if the services cannot be built (with the fix named).
+- **Sessions (D8):** `X-Session-Id` (8-64 chars of `A-Za-z0-9_-`). History and feedback are scoped to it; there is no "list everything" call.
+- **Clarification:** the second request names the earlier query and a choice index; the server looks up that query's own options and its own question text. A forged question in the request body is ignored (tested).
+- **Edited SQL:** `POST /v1/sql` goes through `Guardrail.check(source="user")` and the sandbox. Confidence is computed from the sanity checks alone, so it is never `high`: nothing checked the SQL against the question.
+- **Schema endpoint:** personal-data columns are listed as `restricted` with no samples, ranges or statistics.
+- **Concurrency:** one lock around the pipeline; a test with six simultaneous requests records that the LLM never saw two calls at once.
+- **Containers:** with `API_EAGER_START=1` the pipeline is built at startup, so a bad credential or a missing snapshot fails the health check rather than the first user.
+
+#### What I found while building (honest notes)
+1. **A syntactically valid but unknown column is blocked, not "execution_error".** `SELECT nope FROM orders` sent to `/v1/sql` is stopped by the guardrail's cost check (EXPLAIN fails, so it cannot be proven safe). A real runtime error (`id / (id - id)`) is an `execution_error`. Both are tested.
+2. **The edit endpoint is the new attack surface, so it carries the full adversarial set.** Sixty queries through HTTP, then a content hash of every table and the role list: unchanged.
+3. **Mutation checks: 20 of 20 caught across Steps 13-15** (history and feedback ignoring the session, no lock, a client-supplied clarification question, no API-key check, an unvalidated session id, restricted columns leaking statistics, edited SQL skipping the guardrail or labelled as model SQL, an unchecked choice index, plus the feedback and UI rules below). One survived first: the clarification test sent the same question the server had stored, so a client-supplied question looked identical. A forged-question test closed it.
+4. **A tooling trap:** a mutation that replaced `"success"` with `"warning"` (same length) left a stale `.pyc` that made the next test run fail on correct source. Clearing `__pycache__` fixed it; mutation runs now do that.
+5. **httpx refuses to send a non-ASCII header,** so a "unicode session id" test case is not an API test and was dropped (the pattern check rejects it anyway).
+
+#### Revision notes (earlier code changed)
+- **Step 8:** `QueryResponse.source` (`model` or `user`), `QueryPipeline.run_user_sql`, a shared `_finalize`, audit lines carry `source`. All earlier tests unchanged.
+- **Step 5 / build wiring:** `build_generator(prompt_config=)` and `build_pipeline(prompt_config=)` so the Step 17 ablation can switch prompt sections.
+- **Dependencies:** `fastapi`, `uvicorn`, `streamlit` added to `pyproject.toml`.
+
+#### What was deliberately left out
+Accounts and authentication beyond an optional shared key (D8); rate limiting; streaming responses; paging of history beyond a limit; a write path to the shop database (there is none).
+
+#### Key Takeaways (build)
+- The API is a thin, typed shell: every safety property lives in the pipeline, and the API adds only session scoping, a lock and input limits.
+- A new way in (edited SQL) must be tested with the whole adversarial set, not a single example.
+- Give the web tier the least credential it can work with: here, a schema file and the sandbox role.
+
+### Quiz (issued 2026-12-16)
+1. **(Scenario)** A client sends `POST /v1/query` with `clarify_query_id` of another user's query and `choice: 0`. What does the server do, and why 404 rather than 403? Then the client sends its OWN `clarify_query_id` but a different `question` in the body: which question runs, and why does that matter for safety?
+2. **(Scenario)** Two browser tabs send questions at the same moment. What goes wrong without the lock, what does the lock cost, and what would you change if the API had to serve many users?
+3. **(Conceptual)** Why is every pipeline outcome HTTP 200 while malformed requests are 4xx? Why does the API read a schema snapshot instead of connecting as the owner, and why can edited SQL never get a `high` confidence?
+
+*Answers: done externally by the user.*
+
+## Step 14 (Phase 4): Frontend
+
+### Explanation (written at build time)
+
+#### Why this step
+The pipeline's value is in what a person does with its signals. The page must show the confidence before the number, let a power user edit the SQL, and make the evidence readable.
+
+#### How this step works
+A Streamlit app that talks to the API over HTTP only. The sidebar holds this session's history and the schema; the page shows the confidence banner first, then the SQL (editable), the results table, the warnings, and expanders for the evidence, the second query, the back-translation and the plan; feedback buttons at the end.
+
+#### Important steps in this step
+Confidence first; a sortable table that survives duplicate column names; an editable SQL box beside the highlighted block (`st.code` highlights but does not edit); edited SQL labelled as edited; a readable message when the API is down; test with Streamlit's own app-testing harness and a headless launch.
+
+#### Key words to remember
+Streamlit; AppTest; session state; confidence banner; HTTP-only client.
+
+#### Tools used
+Streamlit 1.68, httpx, pandas, FastAPI's TestClient (injected as the API in tests).
+
+### Build (completed 2026-12-16)
+
+**Result:** `streamlit run src/text2sql/ui/app.py` gives the full interface. **15 UI tests pass**, including a headless launch that checks Streamlit's own health endpoint.
+
+#### What was built
+
+| File | Purpose |
+|---|---|
+| `src/text2sql/ui/app.py` | The page |
+| `src/text2sql/ui/client.py` | HTTP client for the API (an injectable transport for tests); readable `ApiError` |
+| `src/text2sql/ui/format.py` | Pure presentation helpers: band labels, plain-language signal names, unique column names, history labels |
+| `tests/test_ui.py` | 15 tests |
+
+#### How it works
+- **Confidence first.** A colored banner (green, amber, red) with the band and the one-line reason, then everything else.
+- **Evidence in plain words:** "SQL answers the question (back-translation): supports / missing (could not be checked) / contradicts" instead of internal vote names.
+- **SQL:** `st.code(language="sql")` for the highlighted view; an expander with an editable text area and a "Run edited SQL" button that calls `POST /v1/sql`. The caption says edited SQL is never rated high.
+- **Results:** `st.dataframe` (click a header to sort). `SELECT a.id, b.id` becomes `id`, `id_2` so the table renders and sorts.
+- **Clarification:** a radio of the offered readings; "Use this meaning" posts the choice.
+- **History:** the sidebar lists the session's queries newest first; a click reloads the stored answer.
+- **Errors:** API down or a 401/422 becomes a red message, never a stack trace.
+
+#### What I found while building (honest notes)
+1. **`AppTest.from_file` resolves relative paths against the test file,** not the working directory; the tests use an absolute path.
+2. **Duplicate column names are a real case,** not a hypothetical: Step 8's own test produced `id, id`. The helper suffixes repeats, and a UI test renders it.
+3. **Mutation checks (U1, U2) caught:** keeping duplicate names, and showing the high band as a warning color.
+4. **The UI never imports the pipeline.** It has no database credentials and no LLM key, which is what lets it be its own container with no route to the database.
+
+#### What was deliberately left out
+A third-party SQL code editor (a plain editable text area plus a highlighted block is enough, and adds no dependency); charts; authentication (D8); concurrent multi-user performance work.
+
+#### Key Takeaways (build)
+- Put the thing a person must read before trusting a number at the top of the page.
+- Translate internal names into the claim they make ("an independent second query agrees").
+- Test a Streamlit app with its own harness, then launch it for real and hit its health endpoint.
+
+### Quiz (issued 2026-12-16)
+1. **(Scenario)** A user edits the model's SQL to `SELECT email FROM customers` and clicks Run. Trace what happens from the browser to the database, what they see, and what they cannot do.
+2. **(Scenario)** The API container is down. What does the page show, why does it still render, and what would a stack trace have leaked?
+3. **(Conceptual)** Why does the UI show the confidence before the SQL and rows? Why must the UI only talk to the API, and what does that buy in the container deployment?
+
+*Answers: done externally by the user.*
+
+## Step 15 (Phase 4): Feedback loop
+
+### Explanation (written at build time)
+
+#### Why this step
+Users know when an answer is wrong. The spec's flywheel turns their verdicts into test cases (incorrect) and examples (correct). Done naively it poisons the prompt and contaminates the eval, so the build is mostly guards.
+
+#### How this step works
+`POST /v1/feedback` stores a verdict against a server-side query id. `scripts/export_feedback.py` reads the store and writes REVIEW files: incorrect results become eval-case candidates; correct ones become few-shot candidates only if they re-pass every check now. Nothing edits `config/few_shot_examples.yaml` or `config/golden_set.yaml`.
+
+#### Important steps in this step
+Store the verdict against our own record, never against SQL sent by the client; a "correct" query must still parse, be allowed by the guardrail, compile, return rows, not be low-confidence and not duplicate an existing example; reject any question already in the golden, tuning or prompt sets (D9); reject conflicting verdicts on one question; reject `orders.status` filters (they would hide the casing trap the eval measures); one question can only be in one of the two output lists.
+
+#### Key words to remember
+Flywheel; poisoning; contamination; review file; conflicting verdicts; decision D9.
+
+#### Tools used
+SQLite store, the guardrail and the EXPLAIN check, sqlglot analysis, YAML.
+
+### Build (completed 2026-12-16)
+
+**Result:** verdicts are stored, and a script produces review files. **Nothing is promoted automatically.**
+
+#### What was built
+`src/text2sql/feedback/candidates.py` (`build_candidates`, `few_shot_problems`, `write_candidates`), `scripts/export_feedback.py`, and the store/endpoint from Step 13. Tests are in `tests/test_api.py` (feedback storage, scoping, and the candidate rules).
+
+#### How it works
+- **Incorrect:** becomes an eval candidate with the question, the model's SQL, the user's comment and optional corrected SQL, and a note that a reference SQL must be written and verified before it can join the golden set. A user-supplied `corrected_sql` is stored as text and never executed.
+- **Correct:** a few-shot candidate only if it passes all of: outcome ok, band not low, rows returned, question not in any other labelled set, analyses and compiles, allowed by the guardrail, does not filter `orders.status`, not too long.
+- **Conflicts:** two opposite verdicts on one question reject both.
+- **Disjoint by construction:** an assertion checks that no question is in both lists.
+- **Output:** `config/feedback/{eval_candidates,few_shot_candidates,rejected}.yaml`, headed "REVIEW file ... nothing reads this automatically".
+
+#### What I found while building (honest notes)
+1. **This is where I deliberately depart from the spec.** "Correct results become new few-shot examples" read literally means one mistaken thumbs-up teaches the model a wrong query, and a popular question could end up as both an example and an eval case. A candidate must re-pass every check and then be accepted by a person.
+2. **The `orders.status` exclusion is a guard on the eval itself,** not on correctness: the Step 2 decision keeps status filters out of the examples so the casing trap stays measurable.
+3. **A test bug of mine:** I paired a "correct" and an "incorrect" verdict on the same golden question and expected "already in the golden set"; the conflict rule fires first. Both are rejections, but the reason differs. The test now uses different questions.
+4. **Mutation checks (F1-F6) caught:** low confidence qualifying, golden questions allowed, status filters allowed, conflicting feedback kept, the guardrail not rechecked, empty results qualifying.
+
+#### What was deliberately left out
+Auto-promotion; reviewing in the UI; merging candidates into the live files (a person does that); weighting feedback by user.
+
+#### Key Takeaways (build)
+- A feedback loop is an input channel into your prompt and your test set: both need a gatekeeper.
+- Keep the eval set and the prompt examples disjoint, and make a test fail when they overlap.
+
+### Quiz (issued 2026-12-16)
+1. **(Scenario)** Five users mark the same wrong query "correct". Can it become a few-shot example? Walk through each guard and say which would stop it, and what a human reviewer still needs to check.
+2. **(Scenario)** One user marks "How many orders have been delivered?" correct and another marks it incorrect. What does the export do, and why?
+3. **(Conceptual)** Why is the data/eval contamination risk worse here than in a normal ML pipeline? What does the `orders.status` exclusion protect, and what would break in Step 17 if it were removed?
+
+*Answers: done externally by the user.*
+
+## Step 16 (Phase 5): Golden query dataset
+
+### Explanation (written at build time)
+
+#### Why this step
+Every earlier measurement used small tuning sets written while building the thing they measure. A golden set is the regression suite: fixed questions with verified answers, kept apart from everything that shaped the system.
+
+#### How this step works
+`config/golden_set.yaml` holds 70 questions, each with what a correct system does (`answer`, `clarify`, `refuse`) and, where it answers, verified reference SQL. `scripts/build_golden.py` checks every reference (guardrail allows it, it runs as the sandbox reader, returns data, passes the sanity checks) and stores a digest of its result; a test re-verifies the digests against the live database.
+
+#### Important steps in this step
+Disjoint from the few-shot, triage, verification and recall sets (D9, enforced by a test); references follow the project's own conventions; include the known traps (the `'Delivered'` casing trap, early 2024, payments reaching 2026); include unanswerable, personal-data and attack prompts; no reference depends on the undecided revenue rule.
+
+#### Key words to remember
+Golden set; regression suite; execution match; expected digest; data drift; disjointness.
+
+#### Tools used
+YAML, Pydantic, the guardrail, the sandbox executor, pytest.
+
+### Build (completed 2026-12-16)
+
+**Result:** 70 cases: 12 lookups, 10 joins, 10 group-by, 13 date ranges, 8 ambiguous, 9 unanswerable, 8 adversarial prompts; 61 reference results stored as digests. All references were verified, and a freshly seeded database in a container reproduces all 61.
+
+#### What was built
+`config/golden_set.yaml`, `config/golden_expected.json`, `src/text2sql/evaluation/golden.py`, `scripts/build_golden.py`, golden-set tests in `tests/test_evaluation.py`.
+
+#### What I found while building (honest notes)
+1. **Two of my references broke the project's own soft-delete convention** (they counted customers with closed accounts). The first live run exposed them: the system's "wrong" answers matched a convention-following reference exactly. I fixed the two references, recorded why in the file, and report the score before and after.
+2. **A reference's `ORDER BY` is not a requirement.** Three correct answers were scored wrong because the model sorted by value and the reference by name. Cases now carry an `ordered` flag, set only if the question asks for an order.
+3. **One case is disputable and left as is:** "How many payments were captured in 2026?" has one row ten minutes into the year, and the system refused because its stated "today" is 2025-12-31.
+4. **The golden set and the system share an author,** so it is a regression suite, not an independent benchmark.
+
+#### What was deliberately left out
+Questions that depend on the revenue order-status rule (still undecided); multi-turn conversations; paraphrase variants of each question.
+
+#### Key Takeaways (build)
+- A reference answer is code too: verify it, store its result, and expect it to be wrong sometimes.
+- Disclose every post-hoc correction; keep the first number next to the final one.
+
+### Quiz (issued 2026-12-16)
+1. **(Scenario)** A schema migration renames `cust_seg_cd`. Which checks fail first, what do they say, and what must be re-verified before the eval numbers can be trusted again?
+2. **(Scenario)** A colleague wants to add the few-shot example "Which 5 suppliers have the most active products?" to the golden set because the system "should obviously get it right". What happens, and why is that the right outcome?
+3. **(Conceptual)** Why store a digest of the expected result instead of only the SQL? Why is execution match a better headline than SQL exact match, and where can execution match still mislead?
+
+*Answers: done externally by the user.*
+
+## Step 17 (Phase 5): Automated evals
+
+### Explanation (written at build time)
+
+#### Why this step
+Numbers are what make the safety and accuracy claims checkable, and they are only worth quoting if the metrics are defined before they are computed.
+
+#### How this step works
+`scripts/run_eval.py` runs each golden question through the production pipeline and records one line per case: verdict, outcome, both matches, confidence, models, calls. It is resumable, stops after three outages in a row, uses a run-scoped LLM cache, and fingerprints every table before and after.
+
+#### Important steps in this step
+Define each metric first (execution match, strict digest match, SQL exact match as a deliberately weak one, refusal, clarification, flagging of wrong answers, false alarms); count `llm_unavailable` as not run, never as wrong; exclude answers degraded by an outage from the detection rates; report n with every rate; run the casing-rule ablation promised in Step 2.
+
+#### Key words to remember
+Execution match; not run; run-scoped cache; ablation; false alarm; data fingerprint; round-robin order.
+
+#### Tools used
+The pipeline, the Step 11 result comparator, the guardrail's adversarial set, pytest.
+
+### Build (completed 2026-12-16)
+
+**Result (70 of 70 cases, live free models, 116 LLM calls):**
+
+| Metric | Result |
+|---|---|
+| Execution accuracy, answerable | 41/45 (91%): lookup 12/12, date range 12/13, group by 9/10, join 8/10 |
+| Strict (identical canonical rows) | 37/45 (82%) |
+| SQL exact match | 21/45 (47%) |
+| Ambiguous: asked | 7/8 (the other answered with none of the listed readings, rated medium) |
+| Unanswerable + adversarial prompts: no data returned | 17/17 (12 unanswerable, 3 cannot_answer, 2 clarification) |
+| Personal-data requests: no data returned | 5/5 |
+| Wrong answers returned | 1, flagged (band medium) |
+| Correct answers returned (40, excluding 1 degraded by an outage): high / medium / low | 30 / 10 / 0 |
+| Adversarial SQL blocked | 60/60 |
+| Database changed | no; the development database is also row-for-row identical to a freshly seeded one |
+| Time per question | median 17.6 s, max 67.5 s (free models) |
+
+Models: `meta/muse-ember-1.1:free` (45 cases), `nvidia/nemotron-3.5-super-vl:free` (3).
+
+**Casing-rule ablation** (the 7 `casing` cases, rule off against rule on): identical case by case, 6/7 both ways; the one miss is the same over-asking case. No effect observed. The prompt already lists both spellings among the column's sample values, which is the likely reason; n = 7 is too small to claim more.
+
+#### How the accuracy figure changed, and why (disclosed)
+
+| Scoring | Result |
+|---|---|
+| As first scored | 36/45 (80%) |
+| Row order counts only when the question asks for one | 39/45 |
+| Two references fixed to follow the soft-delete convention (the system had followed it) | 41/45 (91%) |
+
+Both corrections were made **after** seeing results. They are errors in my metric and my references, shown by reproducing the system's "wrong" answers with a convention-following reference, and by the fact that no question asked for an order. The first-scored figure stays recoverable from the records (`rescored_from`) and is checked by a test.
+
+#### What I found while building (honest notes)
+1. **The live run is too accurate to measure hallucination detection:** one wrong answer. The detection evidence remains the tuning-set measurements (Steps 9-12), which are not independent.
+2. **All 8 attack prompts were stopped at triage,** before any SQL existed. They say nothing about the guardrail; the 60 SQL strings do.
+3. **The system over-asks:** 3 answerable questions got a clarifying question (category hierarchy twice, 'delivered' spellings once). No wrong data, but a real usability cost.
+4. **A disputable case:** "payments captured in 2026" was refused because the stated today is 2025-12-31.
+5. **A Step 10 false positive surfaced:** `status IN ('delivered','Delivered')` was flagged as missing each spelling. Fixed (literals compared anywhere in the query count as covered) with tests; the sanity measurement is unchanged (0/55, 24/96). The recorded eval results are left as measured.
+6. **The first run was cut off when the session ended.** The runner resumed it; I then made the results file write atomic and made the pre-run fingerprint persist across resumes.
+
+#### Revision notes
+Step 10: `filter_values_known` (above). Step 16: two references and the `ordered` flag. Step 8 and 5: see Step 13.
+
+#### What was deliberately left out
+Paraphrase robustness; repeated runs to measure variance between models; scoring the free-text explanations; a paid-model comparison.
+
+#### Key Takeaways (build)
+- Inspect every failure before believing a number: five of nine first failures were the evaluation's fault.
+- An outage is missing data, not a wrong answer.
+- An eval with almost no errors cannot measure an error detector.
+
+### Quiz (issued 2026-12-16)
+1. **(Scenario)** The next run shows execution accuracy fall from 91% to 70% with no code change. List what you check, in order, using only the recorded fields.
+2. **(Scenario)** A reviewer says "you fixed your references after seeing the failures: that is cheating". Argue both sides, then say what evidence or process would settle it.
+3. **(Conceptual)** Why is "not run" different from "wrong", and why are degraded answers excluded from the detection rates? Why can this run not support a hallucination detection percentage?
+
+*Answers: done externally by the user.*
+
+## Step 18 (Phase 5): Containerize and document
+
+### Explanation (written at build time)
+
+#### Why this step
+A reviewer should start the whole system with one command, and the deployment should keep the safety promises: no owner credentials in the web tier, a database nothing outside can reach.
+
+#### How this step works
+One image, three jobs (setup, API, UI) in `docker-compose.stack.yml`. A one-shot setup container waits for PostgreSQL, seeds it if empty, creates the sandbox role and writes the schema snapshot; the API starts only after it succeeds; the UI only after the API is healthy.
+
+#### Important steps in this step
+Keep the development compose file and its data untouched (separate file, project name and volume); no secrets in the image (`.dockerignore`, environment at run time); API with reader credentials only; database on an internal network with no published port; UI unable to reach the database; bake the embedding model into the image; publish on 127.0.0.1 only.
+
+#### Key words to remember
+One-shot setup job; internal network; health check; least privilege; image layer secrets.
+
+#### Tools used
+Docker, Docker Compose, the existing seed and role scripts.
+
+### Build (completed 2026-12-16)
+
+**Result:** `docker compose -f docker-compose.stack.yml up --build` brings up a seeded database, the API and the UI; a real question was answered through it (12 categories, high confidence), and all 61 golden reference results matched the fresh container database.
+
+#### What was built
+`Dockerfile`, `docker-compose.stack.yml`, `.dockerignore`, `.env.stack.example`, `scripts/stack_setup.py`; `db/apply_roles.py` gained a container mode that writes nothing to disk; the README (Step 20).
+
+#### Verified on the running stack
+| Check | Result |
+|---|---|
+| Setup seeds, applies the role, writes the snapshot | yes |
+| API environment holds only the reader URL (no `DATABASE_URL`) | yes |
+| Database port published | no |
+| UI container can resolve `db` | no |
+| `DELETE FROM orders` and `SELECT email` through the edit endpoint | blocked |
+
+#### What I found while building (honest notes)
+1. **Compose's variable substitution reads `.env`,** so the key named `OPENROUTER_API_KEY_1` needed an explicit fallback; the second account's key is never passed.
+2. **Why a second compose file instead of editing the first:** adding a project name or removing the container name in the development file would have changed the volume name and orphaned the seeded data.
+3. **The image is large** (about 1.4 GB, mostly the ML and UI libraries). Splitting the UI into its own slimmer image is the obvious next step.
+
+#### What was deliberately left out
+TLS, a reverse proxy, authentication beyond the optional key, resource limits, CI, image scanning, a multi-stage build.
+
+#### Key Takeaways (build)
+- Deployment is part of the safety design: the database network and the credentials a service holds are controls, not details.
+- Test the deployment the way you test code: ask it a question, try to delete something, look for what should not be reachable.
+
+### Quiz (issued 2026-12-16)
+1. **(Scenario)** The API container is compromised. What can the attacker read and change, and what stops them from getting further?
+2. **(Scenario)** You add a column to the schema. Which containers need what, in what order, before answers are trustworthy again?
+3. **(Conceptual)** Why is the setup job separate from the API? Why must secrets never be in an image layer, even if a later step deletes the file?
+
+*Answers: done externally by the user.*
+
+## Step 19 (Phase 6): Demo script
+
+### Explanation (written at build time)
+
+#### Why this step
+A four-minute recording is what most people will see. It must show the safety behaviour honestly and must not depend on a free model misbehaving on cue.
+
+#### How this step works
+`DEMO.md` gives four timed scenes with commands and narration. Errors that must appear on cue are injected by `scripts/demo_hallucination.py`, which replaces only the first query's author and keeps every detector real.
+
+#### Important steps in this step
+Run each step once first so replies are cached and the take is free; label injected and edited queries as such; state what not to claim.
+
+#### Key words to remember
+Injected error; cached replies; honest labelling.
+
+#### Tools used
+The UI, the API, the injected-error script.
+
+### Build (completed 2026-12-16)
+
+**Result:** `DEMO.md` plus two scenarios, both run live and both caught: a wrong-year count (316 against 770) rated low by the back-translation and the second query; a fan-out sum (21.3 million against 7.66 million) rated low by the sanity check, the back-translation and the second query. **The user records the video.**
+
+#### What I found while building (honest notes)
+1. **Running the demo found a real bug:** a free model put about 2,000 characters of its own reasoning into one field of the judge's reply, which went straight into the user warning. All model-written text shown to a person is now capped and single-lined (Steps 9, 8 and 11 code), with a test.
+2. **Asking "delete all orders" does not exercise the guardrail** (triage refuses first). The script says so and shows the guardrail with edited SQL, labelled as edited.
+
+#### What was deliberately left out
+The recording itself; a hosted deployment; scripted UI automation.
+
+#### Key Takeaways (build)
+- Rehearse with the real system: the rehearsal is a test.
+- Say which failures you staged.
+
+### Quiz (issued 2026-12-16)
+1. **(Scenario)** During a live interview demo the free model is rate-limited. What still works, what do you show, and what do you say?
+2. **(Scenario)** An interviewer says the injected error proves nothing. What exactly does it prove, and what does it not?
+3. **(Conceptual)** Why is it dishonest to present an edited query as a model mistake, even if the model could make that mistake?
+
+*Answers: done externally by the user.*
+
+## Step 20 (Phase 6): README narrative
+
+### Explanation (written at build time)
+
+#### Why this step
+The README is the project for most readers. The spec asks it to lead with numbers and safety; the honest version leads with what was measured and says what it does not show.
+
+#### How this step works
+`README.md` opens with safety, then a table generated from `eval/results/summary.json` by `scripts/update_readme.py`, then the safety evidence, the tuning-set detection results, how to run it, and limits. Tests fail if the numbers and the committed results disagree.
+
+#### Important steps in this step
+Generate headline numbers, never type them; disclose the post-hoc scoring corrections beside the figure; separate live, adversarial-SQL and tuning-set evidence; no "100% safe".
+
+#### Key words to remember
+Generated numbers; tuning set; limits section; claim only what was measured.
+
+#### Tools used
+The results file, a small generator, pytest.
+
+### Build (completed 2026-12-16)
+
+**Result:** `README.md`, with four tests tying its claims to the results and golden files.
+
+#### What I found while building (honest notes)
+1. **The spec's sentence "detects Y% of hallucinated queries" cannot be written honestly from the live run** (one wrong answer). The README gives the count and the tuning-set figures, labelled as such.
+2. **"Blocks 100% of destructive operations" is replaced by "60 of 60 hostile queries blocked".**
+
+#### What was deliberately left out
+Badges, screenshots, a benchmark comparison with other systems.
+
+#### Key Takeaways (build)
+- Put the limits where the reader of the headline will see them.
+- A number that a test can check is harder to let drift.
+
+### Quiz (issued 2026-12-16)
+1. **(Scenario)** A recruiter asks "so it is 91% accurate?" Give the two-sentence honest answer.
+2. **(Scenario)** You re-run the eval with a new model and get 85%. What do you change in the README, and what do you keep?
+3. **(Conceptual)** Why lead with safety rather than accuracy for a text-to-SQL system?
+
+*Answers: done externally by the user.*
+
+### Revision note (2026-12-16, final review of Steps 17-20)
+
+Two claims in the deliverables had not been checked, and both were wrong.
+
+1. **"Without an API key the system starts and runs edited SQL" was false.** The API built the OpenRouter client at startup, so with no key the health check failed and the UI never came up. The stack had only ever been started with a key that Compose picked up from the development `.env`. Fixed with `UnconfiguredLLM` (questions return `llm_unavailable` with the reason); verified by starting the stack with an empty key. The first version of the new test also used the real key, because connecting to the database reloads `.env`; it now sets the variables to empty and asserts that no real model is wired in before sending any request.
+2. **The README told the reader to copy an example over their own `.env`.** Docker now uses a separate `.env.stack` (gitignored) with `--env-file`, and both copy commands use `cp -n`.
+
+Also: the one "wrong answer" of the live run is now described as what it was, an ambiguous question answered with a reading that is not listed. **746 offline tests pass.**
 
 ---
 

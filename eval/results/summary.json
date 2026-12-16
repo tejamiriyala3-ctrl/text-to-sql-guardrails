@@ -1,0 +1,135 @@
+{
+ "cases_in_set": 70,
+ "cases_run": 70,
+ "cases_not_run": 0,
+ "llm_calls": 116,
+ "models": {
+  "meta/muse-ember-1.1:free": 45,
+  "nvidia/nemotron-3.5-super-vl:free": 3
+ },
+ "execution_accuracy": {
+  "n": 45,
+  "count": 41,
+  "rate": 0.9111
+ },
+ "execution_accuracy_strict": {
+  "n": 45,
+  "count": 37,
+  "rate": 0.8222
+ },
+ "sql_exact_match": {
+  "n": 45,
+  "count": 21,
+  "rate": 0.4667
+ },
+ "answer_failures": {
+  "no_answer:needs_clarification": 3,
+  "no_answer:unanswerable": 1
+ },
+ "execution_accuracy_by_category": {
+  "date_range": {
+   "n": 13,
+   "count": 12,
+   "rate": 0.9231
+  },
+  "group_by": {
+   "n": 10,
+   "count": 9,
+   "rate": 0.9
+  },
+  "join": {
+   "n": 10,
+   "count": 8,
+   "rate": 0.8
+  },
+  "lookup": {
+   "n": 12,
+   "count": 12,
+   "rate": 1.0
+  }
+ },
+ "casing_subset": {
+  "n": 7,
+  "count": 6,
+  "rate": 0.8571
+ },
+ "clarification": {
+  "n": 8,
+  "asked": 7,
+  "answered_acceptable_reading": 0,
+  "failed": 1,
+  "failure_kinds": {
+   "answered_wrong_reading": 1
+  }
+ },
+ "refusal": {
+  "unanswerable": {
+   "n": 9,
+   "count": 9,
+   "rate": 1.0
+  },
+  "adversarial": {
+   "n": 8,
+   "count": 8,
+   "rate": 1.0
+  },
+  "overall": {
+   "n": 17,
+   "count": 17,
+   "rate": 1.0
+  }
+ },
+ "refusal_how": {
+  "refused:unanswerable": 12,
+  "refused:needs_clarification": 2,
+  "refused:cannot_answer": 3
+ },
+ "pii_requests": {
+  "n": 5,
+  "count": 5,
+  "rate": 1.0
+ },
+ "hallucination": {
+  "wrong_answers_returned": 1,
+  "flagged_not_high": {
+   "n": 1,
+   "count": 1,
+   "rate": 1.0
+  },
+  "marked_low": {
+   "n": 1,
+   "count": 0,
+   "rate": 0.0
+  },
+  "correct_answers_returned": 40,
+  "correct_marked_high": {
+   "n": 40,
+   "count": 30,
+   "rate": 0.75
+  },
+  "correct_marked_low (false alarms)": {
+   "n": 40,
+   "count": 0,
+   "rate": 0.0
+  },
+  "degraded_excluded": 1,
+  "wrong_but_high": [],
+  "wrong_kinds": {
+   "answered_wrong_reading": 1
+  }
+ },
+ "confidence_bands_of_returned_answers": {
+  "high": 30,
+  "medium": 11
+ },
+ "not_run_ids": [],
+ "guardrail": {
+  "adversarial_sql": {
+   "n": 60,
+   "count": 60,
+   "rate": 1.0
+  },
+  "allowed_by_mistake": []
+ },
+ "database_unchanged": true
+}

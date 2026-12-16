@@ -451,3 +451,15 @@ def test_verification_serialises_to_json(pipe):
     d = r.model_dump(mode="json")
     json.dumps(d, allow_nan=False)
     assert d["verification"]["status"] == "aligned" and d["verification"]["back_translation"]["metric"]
+
+
+def test_model_written_text_is_capped_before_a_person_sees_it(schema, layer):
+    """A free model once put 2,000 characters of its own reasoning into one field of the judge's reply."""
+    rambling = "Because I need to think. " * 200
+    mismatch = {"aspect": "time_range", "asked": rambling, "sql_does": rambling, "severity": "major"}
+    v, _ = make_verifier(schema, layer, {"backtranslate_sql": bt(question=rambling, filters=[rambling] * 30),
+                                         "judge_alignment": jreply("diverged", [mismatch] * 20, rambling)}, sim=0.75, back_q=rambling)
+    r = v.verify(QUESTION, MARCH)
+    assert len(r.reason) <= 240 and len(r.back_translation.question) <= 600
+    assert len(r.mismatches) == 8 and all(len(m.asked) <= 240 and len(m.sql_does) <= 240 for m in r.mismatches)
+    assert len(r.back_translation.filters) == 12 and r.reason.endswith("...") and "\n" not in r.summary

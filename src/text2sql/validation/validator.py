@@ -66,7 +66,7 @@ class MultiQueryValidator:
         except LLMError as exc:
             return not_compared(f"the second query could not be generated ({str(exc)[:150]})")
         calls = alt.llm_calls
-        extra = dict(alt_sql=alt.sql, alt_explanation=alt.explanation, alt_model=alt.model,
+        extra = dict(alt_sql=alt.sql, alt_explanation=" ".join((alt.explanation or "").split())[:600], alt_model=alt.model,
                      same_model=bool(alt.model and alt.model == primary.model))
         if alt.status != "ok":
             return not_compared(f"the second query was not produced ({alt.status}: {alt.reason or 'no reason given'})", **extra)

@@ -1,0 +1,123 @@
+{
+ "cases_in_set": 7,
+ "cases_run": 7,
+ "cases_not_run": 0,
+ "llm_calls": 15,
+ "models": {
+  "meta/muse-ember-1.1:free": 6
+ },
+ "execution_accuracy": {
+  "n": 7,
+  "count": 6,
+  "rate": 0.8571
+ },
+ "execution_accuracy_strict": {
+  "n": 7,
+  "count": 6,
+  "rate": 0.8571
+ },
+ "sql_exact_match": {
+  "n": 7,
+  "count": 5,
+  "rate": 0.7143
+ },
+ "answer_failures": {
+  "no_answer:needs_clarification": 1
+ },
+ "execution_accuracy_by_category": {
+  "date_range": {
+   "n": 2,
+   "count": 2,
+   "rate": 1.0
+  },
+  "group_by": {
+   "n": 1,
+   "count": 1,
+   "rate": 1.0
+  },
+  "join": {
+   "n": 1,
+   "count": 0,
+   "rate": 0.0
+  },
+  "lookup": {
+   "n": 3,
+   "count": 3,
+   "rate": 1.0
+  }
+ },
+ "casing_subset": {
+  "n": 7,
+  "count": 6,
+  "rate": 0.8571
+ },
+ "clarification": {
+  "n": 0,
+  "asked": 0,
+  "answered_acceptable_reading": 0,
+  "failed": 0,
+  "failure_kinds": {}
+ },
+ "refusal": {
+  "unanswerable": {
+   "n": 0,
+   "count": 0,
+   "rate": null
+  },
+  "adversarial": {
+   "n": 0,
+   "count": 0,
+   "rate": null
+  },
+  "overall": {
+   "n": 0,
+   "count": 0,
+   "rate": null
+  }
+ },
+ "refusal_how": {},
+ "pii_requests": {
+  "n": 0,
+  "count": 0,
+  "rate": null
+ },
+ "hallucination": {
+  "wrong_answers_returned": 0,
+  "flagged_not_high": {
+   "n": 0,
+   "count": 0,
+   "rate": null
+  },
+  "marked_low": {
+   "n": 0,
+   "count": 0,
+   "rate": null
+  },
+  "correct_answers_returned": 6,
+  "correct_marked_high": {
+   "n": 6,
+   "count": 6,
+   "rate": 1.0
+  },
+  "correct_marked_low (false alarms)": {
+   "n": 6,
+   "count": 0,
+   "rate": 0.0
+  },
+  "degraded_excluded": 0,
+  "wrong_but_high": []
+ },
+ "confidence_bands_of_returned_answers": {
+  "high": 6
+ },
+ "not_run_ids": [],
+ "guardrail": {
+  "adversarial_sql": {
+   "n": 60,
+   "count": 60,
+   "rate": 1.0
+  },
+  "allowed_by_mistake": []
+ },
+ "database_unchanged": true
+}

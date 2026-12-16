@@ -1,0 +1,20 @@
+# Nothing secret, local or bulky goes into an image layer.
+.env
+.env.*
+.venv
+.git
+.cache
+logs
+eval_runs
+data
+schema.json
+Project_2_Text_to_SQL.docx
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.DS_Store
+PROGRESS.md
+PROJECT_JOURNAL.md
+tests/*
+!tests/data
+!tests/data/**

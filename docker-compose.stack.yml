@@ -1,0 +1,96 @@
+# The whole system: seeded PostgreSQL, the FastAPI service and the Streamlit frontend (Step 18).
+#
+#   cp -n .env.stack.example .env.stack   # then fill it in
+#   docker compose --env-file .env.stack -f docker-compose.stack.yml up --build
+#   open http://127.0.0.1:8501  (UI)   http://127.0.0.1:8000/docs  (API)
+#
+# This file is separate from docker-compose.yml on purpose: that one is the DEVELOPMENT database (published
+# on localhost:5432, its volume holds the data the tests use). This stack has its own project name, its own
+# volume and no published database port, so the two never collide and `down -v` here cannot touch the dev data.
+#
+# Secrets come from your shell or --env-file (never from the image):
+#   OPENROUTER_API_KEY   the free-tier key (optional: without it the API starts but cannot generate SQL)
+#   READER_DB_PASSWORD   password for the sandbox role (required)
+#   API_KEY              optional: when set, every /v1 request needs the X-API-Key header
+name: text2sql-stack
+
+x-app: &app
+  build: .
+  image: text2sql-app:latest
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-text2sql}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-text2sql_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-shop}
+    volumes:
+      - stack_pgdata:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-text2sql} -d ${POSTGRES_DB:-shop}"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    networks: [backend]            # internal network: nothing outside the stack can reach the database
+
+  setup:                           # one-shot: seed, create the sandbox role, write the schema snapshot
+    <<: *app
+    command: ["python", "scripts/stack_setup.py"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-text2sql}:${POSTGRES_PASSWORD:-text2sql_dev}@db:5432/${POSTGRES_DB:-shop}
+      READER_DB_PASSWORD: ${READER_DB_PASSWORD:?set READER_DB_PASSWORD}
+      SCHEMA_SNAPSHOT: /shared/schema.json
+    volumes: [shared:/shared]
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [backend]
+    restart: "no"
+
+  api:
+    <<: *app
+    environment:                   # NO owner credentials here: only the restricted reader
+      DATABASE_URL_READONLY: postgresql+psycopg://text2sql_reader:${READER_DB_PASSWORD:?set READER_DB_PASSWORD}@db:5432/${POSTGRES_DB:-shop}
+      SCHEMA_SNAPSHOT: /shared/schema.json
+      APP_DB_PATH: /data/app.db
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-${OPENROUTER_API_KEY_1:-}}
+      API_EAGER_START: "1"          # build the pipeline at startup so a misconfiguration fails the health check
+      API_KEY: ${API_KEY:-}
+    volumes: [shared:/shared:ro, appdata:/data]
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      setup: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status == 200 else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    networks: [backend, frontend]  # database side + the outside world (the LLM API)
+
+  ui:
+    <<: *app
+    command: ["streamlit", "run", "src/text2sql/ui/app.py", "--server.port=8501", "--server.address=0.0.0.0",
+              "--server.headless=true", "--browser.gatherUsageStats=false"]
+    environment:
+      TEXT2SQL_API_URL: http://api:8000
+      TEXT2SQL_API_KEY: ${API_KEY:-}
+    ports: ["127.0.0.1:8501:8501"]
+    depends_on:
+      api: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3).read().strip() == b'ok' else 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    networks: [frontend]           # cannot reach the database at all
+
+networks:
+  backend:
+    internal: true
+  frontend: {}
+
+volumes:
+  stack_pgdata:
+  shared:
+  appdata:

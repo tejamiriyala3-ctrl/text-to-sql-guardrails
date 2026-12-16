@@ -20,6 +20,11 @@ from text2sql.schema import extract_schema
 
 def show(r: QueryResponse, max_rows: int = 15) -> None:
     print(f"outcome: {r.outcome}   {r.message}")
+    if r.confidence:
+        c = r.confidence
+        print(f"CONFIDENCE: {c.band.upper()}" + (f"  (ordinal score {c.score}, not a probability)" if c.score is not None else "")
+              + f"\n  {c.reason}")
+        print("  evidence: " + ", ".join(f"{sv.signal}={sv.vote}" for sv in c.signals))
     print(f"request {r.request_id}   model {r.model}   llm_calls {r.llm_calls}"
           f"{'   (repaired after a database error)' if r.repaired_after_error else ''}")
     if r.sql_generated:

@@ -1,0 +1,307 @@
+{
+ "am-best-carrier#0": {
+  "cols": 1,
+  "digest": "4a612993f82a0f38",
+  "rows": 1
+ },
+ "am-best-carrier#1": {
+  "cols": 1,
+  "digest": "3e8098ab43a0e613",
+  "rows": 1
+ },
+ "am-best-customers#0": {
+  "cols": 1,
+  "digest": "08049edc5e51d000",
+  "rows": 10
+ },
+ "am-best-customers#1": {
+  "cols": 1,
+  "digest": "6181d1d91b03c42a",
+  "rows": 10
+ },
+ "am-best-sellers#0": {
+  "cols": 1,
+  "digest": "9c82a7c814000a4a",
+  "rows": 10
+ },
+ "am-best-sellers#1": {
+  "cols": 1,
+  "digest": "e40eac236e4795eb",
+  "rows": 10
+ },
+ "am-earnings-last-year#0": {
+  "cols": 1,
+  "digest": "ca2e660c57eefba8",
+  "rows": 1
+ },
+ "am-earnings-last-year#1": {
+  "cols": 1,
+  "digest": "5d9d893743ae6697",
+  "rows": 1
+ },
+ "am-income-2024#0": {
+  "cols": 1,
+  "digest": "4947e1482f61f8f7",
+  "rows": 1
+ },
+ "am-income-2024#1": {
+  "cols": 1,
+  "digest": "0fa6c45131486f82",
+  "rows": 1
+ },
+ "am-revenue-2025#0": {
+  "cols": 1,
+  "digest": "ca2e660c57eefba8",
+  "rows": 1
+ },
+ "am-revenue-2025#1": {
+  "cols": 1,
+  "digest": "5d9d893743ae6697",
+  "rows": 1
+ },
+ "am-sales-march-2025#0": {
+  "cols": 1,
+  "digest": "3661383e0b8f546d",
+  "rows": 1
+ },
+ "am-sales-march-2025#1": {
+  "cols": 1,
+  "digest": "ada5590bb16b19eb",
+  "rows": 1
+ },
+ "am-vip-sales-2025#0": {
+  "cols": 1,
+  "digest": "dc8d40887356fa9f",
+  "rows": 1
+ },
+ "am-vip-sales-2025#1": {
+  "cols": 1,
+  "digest": "a1be38b53bb9ea89",
+  "rows": 1
+ },
+ "dt-accounts-2023": {
+  "cols": 1,
+  "digest": "cc342be833268464",
+  "rows": 1
+ },
+ "dt-avg-order-nov-2025": {
+  "cols": 1,
+  "digest": "9487358ccf117b47",
+  "rows": 1
+ },
+ "dt-charged-2024": {
+  "cols": 1,
+  "digest": "0fa6c45131486f82",
+  "rows": 1
+ },
+ "dt-delivered-h1-2025": {
+  "cols": 1,
+  "digest": "8be6be919f48642e",
+  "rows": 1
+ },
+ "dt-delivered-mar-2025": {
+  "cols": 1,
+  "digest": "13ce0dd7f70729b2",
+  "rows": 1
+ },
+ "dt-orders-jan-2024": {
+  "cols": 1,
+  "digest": "6a4334a0a22eeb81",
+  "rows": 1
+ },
+ "dt-orders-new-years-eve": {
+  "cols": 1,
+  "digest": "65a1c19da7da80de",
+  "rows": 1
+ },
+ "dt-orders-q4-2025": {
+  "cols": 1,
+  "digest": "f2d2b322db81bb6f",
+  "rows": 1
+ },
+ "dt-payments-2026": {
+  "cols": 1,
+  "digest": "13abdcec529ea3bf",
+  "rows": 1
+ },
+ "dt-payments-dec-2025": {
+  "cols": 1,
+  "digest": "7c9d8eb12956fca5",
+  "rows": 1
+ },
+ "dt-refunds-mar-may-2025": {
+  "cols": 1,
+  "digest": "6f3bb2fbbb9aa59e",
+  "rows": 1
+ },
+ "dt-returned-2025": {
+  "cols": 1,
+  "digest": "bf45d823900e720e",
+  "rows": 1
+ },
+ "dt-reviews-2024": {
+  "cols": 1,
+  "digest": "532d0021d7c71e7e",
+  "rows": 1
+ },
+ "gb-customers-by-segment": {
+  "cols": 2,
+  "digest": "1a33bb89a791b867",
+  "rows": 4
+ },
+ "gb-orders-by-status": {
+  "cols": 2,
+  "digest": "e98b0621ff9c5d93",
+  "rows": 5
+ },
+ "gb-paid-by-method": {
+  "cols": 2,
+  "digest": "f77124b7c54770f6",
+  "rows": 4
+ },
+ "gb-price-by-category": {
+  "cols": 2,
+  "digest": "19fd81184a5feeac",
+  "rows": 8
+ },
+ "gb-products-by-supplier": {
+  "cols": 2,
+  "digest": "7abbffe1c8d4275d",
+  "rows": 12
+ },
+ "gb-rating-by-category": {
+  "cols": 2,
+  "digest": "82d8a74efb1273e8",
+  "rows": 8
+ },
+ "gb-refund-by-reason": {
+  "cols": 2,
+  "digest": "c9369cb921af74c5",
+  "rows": 4
+ },
+ "gb-reviews-by-rating": {
+  "cols": 2,
+  "digest": "e6332ac797c30a13",
+  "rows": 5
+ },
+ "gb-shipments-by-carrier": {
+  "cols": 2,
+  "digest": "d37baf90be093436",
+  "rows": 4
+ },
+ "gb-suppliers-by-country": {
+  "cols": 1,
+  "digest": "5d9ddf081f8bb797",
+  "rows": 1
+ },
+ "jn-audio-reviews": {
+  "cols": 1,
+  "digest": "ff0e8cba5d9c81e1",
+  "rows": 1
+ },
+ "jn-bank-transfer-customers": {
+  "cols": 1,
+  "digest": "073ea973ae4c7f92",
+  "rows": 1
+ },
+ "jn-camping-reviewers": {
+  "cols": 1,
+  "digest": "f6c22e3136cf171e",
+  "rows": 1
+ },
+ "jn-category-product-count": {
+  "cols": 1,
+  "digest": "a07f313fe3897227",
+  "rows": 1
+ },
+ "jn-fixed-coupon-orders": {
+  "cols": 1,
+  "digest": "604817e91041ae90",
+  "rows": 1
+ },
+ "jn-refunded-orders": {
+  "cols": 1,
+  "digest": "6d943e9612821b93",
+  "rows": 1
+ },
+ "jn-refunds-delivered": {
+  "cols": 1,
+  "digest": "45ca2a3e1c42b435",
+  "rows": 1
+ },
+ "jn-top-product-supplier": {
+  "cols": 1,
+  "digest": "5450f3a0c9dd6d24",
+  "rows": 1
+ },
+ "jn-ups-avg-order": {
+  "cols": 1,
+  "digest": "8ff70aee6dab3107",
+  "rows": 1
+ },
+ "jn-vip-orders-2025": {
+  "cols": 1,
+  "digest": "09e702a54c9065e0",
+  "rows": 1
+ },
+ "lk-cancelled-orders": {
+  "cols": 1,
+  "digest": "0a671dd0cf5fb386",
+  "rows": 1
+ },
+ "lk-categories-count": {
+  "cols": 1,
+  "digest": "ea2631a70a6a805c",
+  "rows": 1
+ },
+ "lk-closed-accounts": {
+  "cols": 1,
+  "digest": "f50e7b75f969a58d",
+  "rows": 1
+ },
+ "lk-delivered-orders": {
+  "cols": 1,
+  "digest": "7416fc5a7fdb0419",
+  "rows": 1
+ },
+ "lk-dhl-shipments": {
+  "cols": 1,
+  "digest": "f389f63dcb33e8ed",
+  "rows": 1
+ },
+ "lk-german-suppliers": {
+  "cols": 1,
+  "digest": "ba9366ae5e75a63e",
+  "rows": 2
+ },
+ "lk-max-price": {
+  "cols": 1,
+  "digest": "a78a1ea11f46c97b",
+  "rows": 1
+ },
+ "lk-payment-methods": {
+  "cols": 1,
+  "digest": "23c99ea56ac6e7f7",
+  "rows": 4
+ },
+ "lk-pending-orders": {
+  "cols": 1,
+  "digest": "d4fba896b2487ff1",
+  "rows": 1
+ },
+ "lk-percent-coupons": {
+  "cols": 1,
+  "digest": "ea2631a70a6a805c",
+  "rows": 1
+ },
+ "lk-reviews-count": {
+  "cols": 1,
+  "digest": "41929eb297ee09e8",
+  "rows": 1
+ },
+ "lk-suppliers-count": {
+  "cols": 1,
+  "digest": "ea2631a70a6a805c",
+  "rows": 1
+ }
+}
