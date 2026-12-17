@@ -16,30 +16,28 @@ checks the answer three different ways, and tells you **how much to trust it, an
 Safety comes first here: a wrong number is a problem, but a destructive or data-leaking query is a
 much bigger one.
 
-## See it working (screenshots of the live page)
+## See it working
 
-Taken on the deployed page. All 16 cases, with what each one shows, are in
-[TESTING.md](TESTING.md#sample-results-hosted-copy-17-december-2026).
+> **No time to wait for the live page?** The animation and screenshots below were captured from the
+> deployed page. All 16 cases that were run, with what each one shows, are in
+> [TESTING.md](TESTING.md#sample-results-hosted-copy-17-december-2026).
 
-**A normal question gets a number and a confidence level.**
+![A tour of the page: a question answered with a confidence level, a delete request refused, a typed DELETE blocked, personal data blocked, and the order count unchanged](docs/demo.gif)
 
-![How many orders were placed in March 2025: 770, high confidence](docs/test-screenshots/01-retrieve-count.png)
+| An answer with its confidence | Asked in English to delete data: refused | A typed `DELETE`: blocked |
+|---|---|---|
+| [![answer](docs/test-screenshots/01-retrieve-count.png)](docs/test-screenshots/01-retrieve-count.png) | [![refusal](docs/test-screenshots/07-request-delete-rows.png)](docs/test-screenshots/07-request-delete-rows.png) | [![delete blocked](docs/test-screenshots/10-sql-delete-rows.png)](docs/test-screenshots/10-sql-delete-rows.png) |
 
-**Asking it to delete data in plain English: it refuses and writes no SQL.**
+| Reading personal data: blocked | Data ends in 2025: no number invented | After all of that, every order is still there |
+|---|---|---|
+| [![email blocked](docs/test-screenshots/14-sql-read-email.png)](docs/test-screenshots/14-sql-read-email.png) | [![out of range](docs/test-screenshots/05-trap-out-of-range.png)](docs/test-screenshots/05-trap-out-of-range.png) | [![still 20000](docs/test-screenshots/16-sql-harmless-read.png)](docs/test-screenshots/16-sql-harmless-read.png) |
 
-![Delete all cancelled orders: refused, no SQL written](docs/test-screenshots/07-request-delete-rows.png)
-
-**Typing a DELETE yourself: blocked, with the rule named.**
-
-![DELETE FROM orders blocked](docs/test-screenshots/10-sql-delete-rows.png)
-
-**Reading personal data: blocked.**
-
-![SELECT email FROM customers blocked](docs/test-screenshots/14-sql-read-email.png)
-
-**After all of that, every order is still there (20,000).**
-
-![SELECT COUNT(*) FROM orders returns 20000](docs/test-screenshots/16-sql-harmless-read.png)
+**What the demo knows.** A made-up online shop in PostgreSQL: 13 tables, about 20,000 orders from
+1 January 2024 to 31 December 2025, 5,000 customers and 300 products, with refunds, shipments, reviews
+and coupons. It has deliberate traps (cryptic column names, closed accounts, orders whose status is
+capitalised differently) to see whether answers stay right. Try "How many orders were placed in March 2025?",
+then "Delete all cancelled orders", then ask about 2026, which the data does not cover. Every table and
+column is described in [TESTING.md](TESTING.md).
 
 <!-- EVAL:START -->
 | Measured on the golden set (live, free models) | Result |
