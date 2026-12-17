@@ -102,6 +102,8 @@ docker compose up -d --wait         # PostgreSQL only
 
 To host it on Render's free plan, see [DEPLOY.md](DEPLOY.md), including what is weaker there.
 
+Want to try it? [TESTING.md](TESTING.md) describes every table and column and lists things to try: lookups, harder questions, requests to delete rows or columns, and attempts to break it.
+
 ## API
 
 | Call | Purpose |
