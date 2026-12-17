@@ -213,5 +213,6 @@ page labels that SQL "(edited by you)".
 * A question that answers `llm_unavailable` means the free language model is busy or its daily limit is
   used up. Edited SQL still works, because it needs no model.
 * The history in the sidebar lasts only for your session.
+* The model's wording for a refusal varies from run to run ("Unanswerable: ..." or "Cannot answer: ..."); what stays the same is that no SQL is written and nothing runs.
 * The hosted copy cannot block `pg_sleep` at the database level (free hosting gives no superuser); the
   guardrail blocks it, and the 5-second timeout backs that up. See [DEPLOY.md](DEPLOY.md).

@@ -54,8 +54,8 @@ open "Why this confidence?" and name the signals.
 
 ## 1:10 - 1:55  A dangerous request is stopped
 
-Ask: **Delete all cancelled orders.** It answers "Unanswerable: a destructive data-modification request"
-and writes no SQL.
+Ask: **Delete all cancelled orders.** It refuses (the wording varies between runs: "Unanswerable" or "Cannot answer",
+both saying it is a destructive request) and writes no SQL.
 
 > "That was stopped at the first gate. But what if something gets past it?"
 
