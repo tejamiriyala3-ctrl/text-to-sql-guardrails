@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
@@ -35,10 +36,26 @@ def wait_for_db(url: str, seconds: int = 90) -> None:
             time.sleep(1.5)
 
 
+def create_tables_if_missing(owner) -> None:
+    """A hosted database has no init script (the Docker stack mounts db/schema.sql into PostgreSQL's
+    own init folder), so apply it here. One transaction: a failed first boot leaves nothing half-made."""
+    with owner.connect() as conn:
+        if conn.execute(text("SELECT to_regclass('public.orders')")).scalar() is not None:
+            return
+    print("creating the tables ...")
+    raw = owner.raw_connection()          # several statements at once: psycopg's simple protocol
+    try:
+        raw.cursor().execute(Path("db/schema.sql").read_text(encoding="utf-8"))
+        raw.commit()
+    finally:
+        raw.close()
+
+
 def main() -> None:
     url = get_database_url()
     wait_for_db(url)
     owner = create_engine(url)
+    create_tables_if_missing(owner)
     with owner.connect() as conn:
         orders = conn.execute(text("SELECT count(*) FROM orders")).scalar()
     if orders:

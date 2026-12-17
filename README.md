@@ -100,6 +100,8 @@ docker compose up -d --wait         # PostgreSQL only
 .venv/bin/streamlit run src/text2sql/ui/app.py
 ```
 
+To host it on Render's free plan, see [DEPLOY.md](DEPLOY.md), including what is weaker there.
+
 ## API
 
 | Call | Purpose |

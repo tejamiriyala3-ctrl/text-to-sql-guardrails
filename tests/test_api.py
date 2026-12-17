@@ -88,7 +88,9 @@ def ask(client, q, sid=SID, **kw):
 
 
 # ================================================================== query
-def test_health_and_no_services_yet():
+def test_health_and_no_services_yet(monkeypatch, tmp_path):
+    # point at a snapshot that cannot exist: a developer's own schema.json must not change the result
+    monkeypatch.setenv("SCHEMA_SNAPSHOT", str(tmp_path / "missing.json"))
     app = create_app(None)
     c = TestClient(app)
     assert c.get("/healthz").json() == {"status": "ok"}

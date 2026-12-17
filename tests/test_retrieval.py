@@ -234,3 +234,10 @@ def test_documents_withhold_sensitive_values_even_if_upstream_leaks(schema, laye
         leaky_customers if t.name == "customers" else t for t in schema.tables]})
     blob = "\n".join(d.text for d in build_documents(leaky_schema, layer))
     assert "alice@example.com" not in blob
+
+
+def test_the_default_embedder_is_one_shared_instance():
+    """Each instance loads its own copy of the model: three copies ran a 512 MB host out of memory."""
+    from text2sql.retrieval import default_embedder
+
+    assert default_embedder() is default_embedder()

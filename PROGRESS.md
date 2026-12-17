@@ -3,7 +3,7 @@
 **Read this file first at the start of every session, before doing anything else.**
 Companion file: `PROJECT_JOURNAL.md` (append-only, full detail). Spec: `Project_2_Text_to_SQL.docx`.
 
-Last updated: 2026-12-16 (ALL 20 STEPS COMPLETE; 746 offline tests; live golden run 70/70 cases, 41/45 execution accuracy (36/45 as first scored), 60/60 adversarial SQL blocked, database unchanged; Steps 1–20 pushed to GitHub)
+Last updated: 2026-12-16 (ALL 20 STEPS COMPLETE; 762 offline tests; live golden run 70/70 cases, 41/45 execution accuracy (36/45 as first scored), 60/60 adversarial SQL blocked, database unchanged; Steps 1–20 pushed to GitHub)
 
 ## Working protocol
 - `explain step N` → no code, then stop. FORMAT FROM STEP 4 ONWARD (user, 2026-12-08): only (1) Why this step, (2) How this step works, (3) Important steps in this step, (4) Key words to remember, (5) Tools used. Nothing else (no Bigger Picture / Production Reality sections). Journal uses the same format.
@@ -133,6 +133,7 @@ Legend: E = explained, B = built, Q = quiz questions issued.
 | Dockerfile, docker-compose.stack.yml, scripts/stack_setup.py, .dockerignore, .env.stack.example | Full stack in containers (separate from the dev compose file) | 18 |
 | DEMO.md, scripts/demo_hallucination.py | Timed demo script; injected-error scenarios | 19 |
 | README.md, scripts/update_readme.py, tests/test_readme.py | Narrative with numbers generated from the results | 20 |
+| render.yaml, scripts/hosted_start.py, DEPLOY.md, tests/test_deploy.py | Render free-plan deployment (one container, password gate, managed-database role mode) | after 20 |
 | scripts/ask.py | End-to-end demo; --pick N for clarification; --json for the API shape | 8 |
 | logs/query_audit.jsonl (gitignored) | One audit line per question | 8 |
 | .venv/ | Python 3.13.7 virtualenv (SQLAlchemy 2.1.10, psycopg 3.3.9, pydantic 2.14.4, PyYAML 6.0.4, fastembed 0.9.1, onnxruntime 1.32.0, numpy 2.5.5, openai 3.66.0, sqlglot 30.39.0, pandas 3.1.2, fastapi 0.168.1, uvicorn 0.57.0, streamlit 1.68.0) | 1–5 |
@@ -156,7 +157,7 @@ Answered externally by the user (protocol change 2026-12-08). Questions are reco
 ## Run state (for the next session)
 - Postgres container `text2sql-db` may need `docker compose up -d --wait` (Docker Desktop must be running). Data persists in the `pgdata` volume; reseed with `.venv/bin/python db/seed.py`, then `.venv/bin/python db/apply_roles.py` (creates the sandbox role text2sql_reader; also after any schema change).
 - The DB owner `text2sql` is a SUPERUSER (Docker image default). Use it only for seeding/extraction; all generated SQL runs as text2sql_reader (DATABASE_URL_READONLY in .env).
-- Tests: `.venv/bin/python -m pytest -q` (746 pass offline; requires `python db/apply_roles.py` once after seeding; first run downloads the 64 MB embedding model). Live LLM test: `pytest -m live -s` (uses free quota; cached on rerun). LLM replies cached in .cache/llm/.
+- Tests: `.venv/bin/python -m pytest -q` (762 pass offline; requires `python db/apply_roles.py` once after seeding; first run downloads the 64 MB embedding model). Live LLM test: `pytest -m live -s` (uses free quota; cached on rerun). LLM replies cached in .cache/llm/.
 - Inspect a prompt: `.venv/bin/python scripts/show_prompt.py "<question>"`.
 - Run the app: `uvicorn text2sql.api.app:app` + `streamlit run src/text2sql/ui/app.py`; full stack: `docker compose -f docker-compose.stack.yml up --build`.
 - Eval: `scripts/run_eval.py --run-id main` (resumable); numbers into README: copy summary/results to eval/results/ then `scripts/update_readme.py`.
@@ -184,6 +185,7 @@ Answered externally by the user (protocol change 2026-12-08). Questions are reco
 - Open (Step 12 findings): (1) 1 false-high in tuning: AVG(subtotal_amount) for 'average order value' (undefined in the semantic layer; add a glossary entry for 'order value' and 'units sold'); (2) 35 of 36 wrong answers are low only because of the two LLM signals: with the quota gone nothing can be high (46 medium, 5 low); (3) divergence mapping was switched to weak_then_escalate after seeing 2/11 correct answers marked low (tuning on a small set); (4) coverage is informational: it flagged 3 of 36 wrong, none correct, and changed no band; (5) the Step 9 'signups-2024' reference still breaks the soft-delete convention.
 - DECIDED by default in Steps 13-20 (user did not choose; change if wanted): D4 = Streamlit; D8 = no accounts (session id header, optional API_KEY); D9 = golden set disjoint from every other labelled set (tested).
 - OPEN after Step 20: (1) revenue order-status scope (no golden answer depends on it); (2) over-asking: 3 answerable golden questions got a clarification; (3) 'order value' / 'units sold' undefined in the semantic layer; (4) thresholds and confidence bands tuned on small self-written sets, not calibrated; (5) record the demo video (user); (6) DONE: Steps 12-20 pushed.
+- DEPLOYMENT (user chose Render, 2026-12-16): files ready and tested locally at 512 MB / 0.1 CPU; pushed to GitHub 2026-12-17 but NOT yet deployed. The user creates the Render account and types APP_PASSWORD and OPENROUTER_API_KEY there. Open: at 0.1 CPU the page shows in ~50 s but answers only after ~3 min (4.5 on first boot); memory peak 430/512 MB; free database expires after 30 days.
 - Known quirk (Step 8): the executor's server-side cursor turns DML into syntax errors (sqlstate 42601 -> classified sql_error -> repairable). The guardrail blocks DML first; if it ever failed, one repair call would be spent, and the repair is re-checked.
 - Step 5 revision note: llm/openrouter.py gained call_deadline_s (hard 60 s per-call deadline) after a 30-min stall in a live run.
 - Step 4 revision notes: prompt.models.Interpretation gained aliases + example_sql; revenue entries in semantic_layer.yaml extended; pytest 'live' marker.

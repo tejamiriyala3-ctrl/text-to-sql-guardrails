@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
 
@@ -94,5 +95,9 @@ class CachedEmbedder:
         os.replace(tmp, self.path)  # atomic: a crash never leaves a half-written cache
 
 
+@lru_cache(maxsize=1)
 def default_embedder() -> CachedEmbedder:
+    """ONE embedding model per process. The table filter, the triage gate and the verifier all ask for it;
+    each new instance loads its own copy of the ONNX model, which ran a 512 MB host out of memory on the
+    first question (found when testing the hosted deployment)."""
     return CachedEmbedder(FastEmbedEmbedder())

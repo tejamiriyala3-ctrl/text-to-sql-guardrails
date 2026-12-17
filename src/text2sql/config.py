@@ -16,6 +16,15 @@ def get_database_url() -> str:
         raise RuntimeError(
             "DATABASE_URL is not set. Copy .env.example to .env and edit it."
         )
+    return with_driver(url)
+
+
+def with_driver(url: str) -> str:
+    """Hosting providers hand out `postgres://` or `postgresql://`, which would make SQLAlchemy look for
+    psycopg2. This project uses psycopg 3."""
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix):]
     return url
 
 

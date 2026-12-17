@@ -3068,6 +3068,21 @@ Two claims in the deliverables had not been checked, and both were wrong.
 
 Also: the one "wrong answer" of the live run is now described as what it was, an ambiguous question answered with a reading that is not listed. **746 offline tests pass.**
 
+### Deployment revision (2026-12-16, after Step 20): hosting on Render
+
+The user chose Render's free plan. The plan gives one web service with 512 MB and 0.1 CPU, a database that expires after 30 days, no superuser guarantee and no pre-deploy step.
+
+**Built:** `render.yaml`, `scripts/hosted_start.py` (setup, then the owner URL is dropped, then API on localhost and UI on `$PORT`), a password gate on the page, a managed-database mode in `render_roles_sql` / `apply_roles.py`, table creation in `stack_setup.py`, the psycopg 3 driver rewrite for hosting URLs, `DEPLOY.md`, `tests/test_deploy.py`. **762 offline tests pass.**
+
+**Tested locally** in one container limited to 512 MB and 0.1 CPU against a PostgreSQL whose owner is not a superuser, with a password containing `/ + =`: setup, a restart on the seeded database, a question answered, 25 results of 1000 rows, peak 430 MB with a browser session (about 370 MB without); a real browser login, clarification and question; UI process holding no secrets and no server process holding the owner URL; the guardrail-off run refused 50 of 60 (51 on Docker: `pg_notify` cannot be revoked), data and roles unchanged. **Not tested on Render itself.**
+
+**What the testing found:**
+1. **The restricted-user setup could not run on a managed database at all.** It needs superuser for some attributes, for `temp_file_limit` and for revoking functions, and it runs in one transaction, so one failure rolled back the column grants too. A managed mode leaves those out and states what is lost.
+2. **Out of memory on the first question.** `default_embedder()` built a new copy of the embedding model on every call: the table filter and the triage gate each loaded one at start-up and the verifier loaded a third at the first question. The page looked healthy and then the process was killed. One shared instance fixed it. It affected every deployment, not just Render.
+3. **Start-up is slow at 0.1 CPU:** about 3 minutes after a restart and 4.5 on the first boot. The page now starts first (46-55 s) so a visitor sees why, instead of a request that hangs and a port the host might give up on. The slowness itself is not solved.
+5. **Using it in a real browser found two more things:** pressing Return in the password box did nothing (only the button did), and Streamlit's developer "Deploy" menu showed on the public page. Both fixed. With a browser session open, memory peaked at 430 MB of 512.
+4. **An earlier test depended on the developer's files:** `test_health_and_no_services_yet` failed as soon as `schema.json` existed. Fixed.
+
 ---
 
 *(Further step sections are appended below.)*

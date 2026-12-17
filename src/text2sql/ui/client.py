@@ -25,7 +25,7 @@ class ApiClient:
         try:
             r = getattr(self.http, method)(path, headers=self.headers, **kw)
         except httpx.HTTPError as exc:
-            raise ApiError(0, f"cannot reach the API: {exc}") from exc
+            raise ApiError(0, f"cannot reach the API (if the app has just started, give it a few minutes): {exc}") from exc
         if r.status_code >= 400:
             try:
                 detail = r.json().get("detail", r.text)

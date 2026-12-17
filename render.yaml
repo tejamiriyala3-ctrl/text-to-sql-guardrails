@@ -1,0 +1,30 @@
+# Render Blueprint: one free web service (UI public, API on localhost inside it) and one free PostgreSQL.
+# See DEPLOY.md. Know before you use it: the free database EXPIRES 30 days after creation (14 days'
+# grace), the service sleeps after 15 idle minutes, and history is wiped on every restart.
+databases:
+  - name: text2sql-db
+    plan: free
+    postgresMajorVersion: "16"      # the version everything was tested on
+    databaseName: shop
+    user: text2sql_owner
+    ipAllowList: []                 # no connections from the public internet
+
+services:
+  - type: web
+    name: text2sql
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerCommand: python scripts/hosted_start.py
+    healthCheckPath: /_stcore/health
+    envVars:
+      - key: DATABASE_URL           # the OWNER connection: used for setup only, removed before the servers start
+        fromDatabase:
+          name: text2sql-db
+          property: connectionString
+      - key: READER_DB_PASSWORD     # password of the restricted query user
+        generateValue: true
+      - key: APP_PASSWORD           # you choose it: the password for the web page
+        sync: false
+      - key: OPENROUTER_API_KEY     # your own free key; entered in the Render dashboard, never in this file
+        sync: false

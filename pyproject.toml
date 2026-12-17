@@ -21,7 +21,7 @@ dependencies = [
     "pandas>=2.2",
     "fastapi>=0.115",
     "uvicorn>=0.30",
-    "streamlit>=1.40",
+    "streamlit>=1.50",
 ]
 
 [project.optional-dependencies]

@@ -45,12 +45,22 @@ def main() -> None:
         set_key(str(ENV), "DATABASE_URL_READONLY", reader_url.render_as_string(hide_password=False))
 
     owner = create_engine(owner_url)
+    with owner.connect() as conn:
+        is_super, can_create_role = conn.execute(text(
+            "SELECT rolsuper, rolcreaterole FROM pg_roles WHERE rolname = current_user")).one()
+    if not (is_super or can_create_role):
+        sys.exit("This database user cannot create roles, so the restricted query user cannot exist. "
+                 "The sandbox is the second safety layer: refusing to continue without it.")
+    managed = not is_super
+    if managed:
+        print("Database owner is not a superuser (managed hosting): no temp-file cap and no database-level "
+              "block on pg_sleep / pg_notify. The guardrail and the statement timeout still apply.")
     schema = extract_schema(owner)
     database = owner_url.database
     with owner.begin() as conn:
-        conn.exec_driver_sql(render_roles_sql(schema, database, password))
+        conn.exec_driver_sql(render_roles_sql(schema, database, password, managed=managed))
     if not no_env_file:
-        Path(__file__).with_name("roles.sql").write_text(render_roles_sql(schema, database, None))
+        Path(__file__).with_name("roles.sql").write_text(render_roles_sql(schema, database, None, managed=managed))
 
     report = create_reader_engine(reader_url.render_as_string(hide_password=False))  # verifies
     with report.connect() as conn:

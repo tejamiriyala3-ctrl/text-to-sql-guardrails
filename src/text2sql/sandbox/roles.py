@@ -42,13 +42,23 @@ def _lit(value: str) -> str:
 
 
 def render_roles_sql(schema: SchemaInfo, database: str, password: str | None,
-                     settings: SandboxSettings | None = None, role: str = READER_ROLE) -> str:
+                     settings: SandboxSettings | None = None, role: str = READER_ROLE,
+                     managed: bool = False) -> str:
     """Return the full migration. With password=None a placeholder is written instead,
-    for a reviewable copy that never contains a secret."""
+    for a reviewable copy that never contains a secret.
+
+    `managed=True` is for hosted databases whose owner is NOT a superuser (e.g. Render). Three
+    things need a superuser and are left out, and the script would otherwise abort as a whole:
+      * the SUPERUSER / REPLICATION / BYPASSRLS attributes (a new role has none of them anyway,
+        and verify_sandbox still checks);
+      * temp_file_limit, so there is NO cap on temporary files (the statement timeout remains);
+      * revoking pg_sleep / pg_notify from PUBLIC, so the DATABASE no longer blocks them (the
+        guardrail still does; a sleep is still ended by the statement timeout)."""
     s = settings or SandboxSettings()
     r = _q(role)
     pw = _lit(password) if password is not None else "'<set by db/apply_roles.py>'"
-    attrs = (f"LOGIN PASSWORD {pw} NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT "
+    attrs = (f"LOGIN PASSWORD {pw} NOINHERIT CONNECTION LIMIT {s.connection_limit}" if managed else
+             f"LOGIN PASSWORD {pw} NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT "
              f"NOREPLICATION NOBYPASSRLS CONNECTION LIMIT {s.connection_limit}")
     lines = [
         f"-- Sandbox role for every LLM- or user-written query (Step 7). Generated from the schema.",
@@ -80,7 +90,9 @@ def render_roles_sql(schema: SchemaInfo, database: str, password: str | None,
         ("temp_file_limit", s.temp_file_limit),
         ("search_path", schema.schema_name),
     ]:
+        if managed and setting == "temp_file_limit":      # superuser-only parameter
+            continue
         lines.append(f"ALTER ROLE {r} SET {setting} = {_lit(value)};")
-    for fn in s.revoke_functions:
+    for fn in ([] if managed else s.revoke_functions):
         lines.append(f"REVOKE EXECUTE ON FUNCTION {fn} FROM PUBLIC;")
     return "\n".join(lines) + "\n"

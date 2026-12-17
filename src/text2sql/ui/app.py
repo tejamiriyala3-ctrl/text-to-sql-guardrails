@@ -6,6 +6,9 @@ SQL (editable), the results, the evidence behind the confidence, and a way to ma
 """
 from __future__ import annotations
 
+import hmac
+import os
+import time
 import uuid
 
 import streamlit as st
@@ -14,6 +17,26 @@ from text2sql.ui import client as api_mod
 from text2sql.ui.format import band_label, history_label, results_frame, shown_sql, signal_rows
 
 st.set_page_config(page_title="Text to SQL, with guardrails", layout="wide")
+
+
+def require_password() -> None:
+    """A shared password (APP_PASSWORD) for a public deployment: without it anyone with the link could
+    spend the LLM quota. No password set (local use) means no gate. Stops the page until it matches."""
+    wanted = os.environ.get("APP_PASSWORD")
+    if not wanted or st.session_state.get("authed"):
+        return
+    st.title("Ask the shop database")
+    given = st.text_input("Password", type="password", key="password")
+    if st.button("Enter", key="enter") or given:       # pressing Return in the box submits too
+        if hmac.compare_digest(given.encode(), wanted.encode()):
+            st.session_state.authed = True
+            st.rerun()
+        time.sleep(1)                       # slows guessing from one browser tab
+        st.error("Wrong password.")
+    st.stop()
+
+
+require_password()
 
 if "session_id" not in st.session_state:
     st.session_state.session_id = "ui-" + uuid.uuid4().hex[:16]
@@ -38,7 +61,7 @@ with st.sidebar:
     if not items:
         st.caption("Nothing asked yet.")
     for it in items:
-        if st.button(history_label(it), key=f"hist-{it['query_id']}", use_container_width=True):
+        if st.button(history_label(it), key=f"hist-{it['query_id']}", width="stretch"):
             full = call(api.history_item, it["query_id"])
             if full:
                 st.session_state.current = {**full["response"], "query_id": it["query_id"]}
@@ -117,14 +140,14 @@ if cur:
         df = results_frame(cur)
         st.markdown(f"**Results**  ({cur['row_count']} row{'s' if cur['row_count'] != 1 else ''}"
                     f"{', truncated at ' + str(cur['row_cap']) if cur.get('truncated') else ''})")
-        st.dataframe(df, use_container_width=True)        # click a column header to sort
+        st.dataframe(df, width="stretch")        # click a column header to sort
 
     for w in cur.get("warnings", []):
         st.warning(w)
 
     if conf:
         with st.expander("Why this confidence? (evidence behind each signal)"):
-            st.dataframe(signal_rows(conf), use_container_width=True, hide_index=True)
+            st.dataframe(signal_rows(conf), width="stretch", hide_index=True)
             if conf.get("self_confidence") is not None:
                 st.caption(f"The model's own self-estimate ({conf['self_confidence']}) is shown for interest only; it is never used.")
     ag = cur.get("agreement")
@@ -136,7 +159,7 @@ if cur:
                 st.code(ag["alt_sql"], language="sql")
             if ag.get("alt_rows"):
                 st.caption("Its result:")
-                st.dataframe(ag["alt_rows"], use_container_width=True)
+                st.dataframe(ag["alt_rows"], width="stretch")
     ver = cur.get("verification")
     if ver and ver.get("back_translation"):
         with st.expander("What the SQL says it answers (blind back-translation)"):
