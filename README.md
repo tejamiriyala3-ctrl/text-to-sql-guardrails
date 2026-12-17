@@ -1,5 +1,14 @@
 # Text-to-SQL with guardrails and hallucination detection
 
+> ## 👉 Try it live: **[text2sql-3sgo.onrender.com](https://text2sql-3sgo.onrender.com)**
+>
+> Ask the shop database a question in English, then try to make it delete something.
+> **What to try is in [TESTING.md](TESTING.md)**, which describes every table and column.
+>
+> * The page asks for a password, to protect the free model quota. Ask the repo owner (open an issue) or [run it yourself](#run-it) with Docker.
+> * It runs on Render's free plan: after 15 idle minutes it sleeps, and waking it takes about 3 minutes. If it says it cannot reach the API, wait and reload.
+> * The free database expires 30 days after it was created (17 December 2026), so the link may stop working after mid-January 2027.
+
 Ask a PostgreSQL database a question in English. The system writes SQL, refuses anything that is not
 a safe read, runs it as a restricted database user inside a transaction that is always rolled back,
 checks the answer three different ways, and tells you **how much to trust it, and why**.
@@ -81,7 +90,7 @@ cp -n .env.stack.example .env.stack     # set READER_DB_PASSWORD, and OPENROUTER
 docker compose --env-file .env.stack -f docker-compose.stack.yml up --build
 ```
 
-UI: http://127.0.0.1:8501 . API docs: http://127.0.0.1:8000/docs . Without an API key the system starts
+UI: http://127.0.0.1:8501 . Without an API key the system starts
 and runs edited SQL, but cannot write SQL. The database is not published and the UI container cannot
 reach it.
 

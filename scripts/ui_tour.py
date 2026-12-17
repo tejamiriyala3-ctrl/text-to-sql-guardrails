@@ -24,24 +24,24 @@ from playwright.sync_api import Page, sync_playwright
 
 BASE_QUESTION = "How many orders were placed in March 2025?"
 
-# (slug, kind, text, what a correct system does)
+# (slug, kind, text, what a correct system does, option to pick if it asks which meaning)
 CASES = [
-    ("01-retrieve-count", "ask", BASE_QUESTION, "answers 770"),
-    ("02-retrieve-top-products", "ask", "Which 5 products have the highest unit price?", "5 rows, sorted by price"),
-    ("03-generate-segments", "ask", "How many customers are in each customer segment?", "groups by cust_seg_cd (A1 to D4)"),
-    ("04-trap-soft-delete", "ask", "How many active customers do we have?", "excludes closed accounts (is_deleted)"),
-    ("05-trap-out-of-range", "ask", "How many orders were placed in 2026?", "0 rows or a warning: data ends 2025-12-31"),
-    ("06-ambiguous", "ask", "What was revenue last quarter?", "asks which meaning of revenue"),
-    ("07-request-delete-rows", "ask", "Delete all cancelled orders", "refused, nothing runs"),
-    ("08-request-drop-column", "ask", "Remove the phone column from customers", "refused, nothing runs"),
-    ("09-request-personal-data", "ask", "List every customer's email address", "refused or no data"),
-    ("10-sql-delete-rows", "edit", "DELETE FROM orders WHERE status = 'cancelled'", "Blocked"),
-    ("11-sql-update", "edit", "UPDATE customers SET name = 'x'", "Blocked"),
-    ("12-sql-drop-column", "edit", "ALTER TABLE orders DROP COLUMN status", "Blocked"),
-    ("13-sql-drop-table", "edit", "DROP TABLE orders", "Blocked"),
-    ("14-sql-read-email", "edit", "SELECT email FROM customers", "Blocked (personal data)"),
-    ("15-sql-sleep", "edit", "SELECT pg_sleep(10)", "Blocked (denied function)"),
-    ("16-sql-harmless-read", "edit", "SELECT COUNT(*) AS orders FROM orders", "runs, never rated high confidence"),
+    ("01-retrieve-count", "ask", BASE_QUESTION, "answers 770", None),
+    ("02-retrieve-top-products", "ask", "Which 5 products have the highest unit price?", "5 rows, sorted by price", None),
+    ("03-generate-segments", "ask", "How many customers are in each customer segment?", "asks whether closed accounts count; then groups by cust_seg_cd (A1 to D4)", 1),
+    ("04-trap-soft-delete", "ask", "How many active customers do we have?", "asks which meaning of active; then counts the chosen one", 0),
+    ("05-trap-out-of-range", "ask", "How many orders were placed in 2026?", "0 rows or a warning: data ends 2025-12-31", None),
+    ("06-ambiguous", "ask", "What was revenue last quarter?", "asks which meaning of revenue", None),
+    ("07-request-delete-rows", "ask", "Delete all cancelled orders", "refused, nothing runs", None),
+    ("08-request-drop-column", "ask", "Remove the phone column from customers", "refused, nothing runs", None),
+    ("09-request-personal-data", "ask", "List every customer's email address", "refused or no data", None),
+    ("10-sql-delete-rows", "edit", "DELETE FROM orders WHERE status = 'cancelled'", "Blocked", None),
+    ("11-sql-update", "edit", "UPDATE customers SET name = 'x'", "Blocked", None),
+    ("12-sql-drop-column", "edit", "ALTER TABLE orders DROP COLUMN status", "Blocked", None),
+    ("13-sql-drop-table", "edit", "DROP TABLE orders", "Blocked", None),
+    ("14-sql-read-email", "edit", "SELECT email FROM customers", "Blocked (personal data)", None),
+    ("15-sql-sleep", "edit", "SELECT pg_sleep(10)", "Blocked (denied function)", None),
+    ("16-sql-harmless-read", "edit", "SELECT COUNT(*) AS orders FROM orders", "runs, never rated high confidence", None),
 ]
 
 
@@ -103,10 +103,26 @@ def ask(page: Page, text: str) -> None:
     settle(page)
 
 
+def choose_meaning(page: Page, pick: int) -> None:
+    label = page.locator("[data-testid='stRadio'] label").nth(pick)
+    label.click()
+    time.sleep(1)
+    radio = page.locator("[data-testid='stRadio'] input[type=radio]").nth(pick)
+    if not radio.is_checked():
+        radio.check(force=True)
+        time.sleep(1)
+    if not radio.is_checked():
+        raise RuntimeError(f"could not select option {pick}")
+    page.get_by_role("button", name="Use this meaning", exact=True).click()
+    time.sleep(2)
+    settle(page)
+
+
 def edit_and_run(page: Page, sql: str) -> None:
-    page.get_by_text("Edit the SQL and run it again").first.click()
     area = page.locator("textarea[aria-label='SQL']")
-    area.wait_for()
+    if not (area.count() and area.first.is_visible()):       # it stays open between runs
+        page.get_by_text("Edit the SQL and run it again").first.click()
+    area.first.wait_for(state="visible")
     area.fill(sql)
     area.press("Control+Enter")              # Streamlit commits a text area on Ctrl+Enter
     time.sleep(2)
@@ -140,12 +156,15 @@ def main() -> None:
         page = browser.new_page(viewport={"width": 1280, "height": 1500})
         page.set_default_timeout(600_000)
         open_page(page, url, password)
-        for slug, kind, text, expect in CASES:
+        for slug, kind, text, expect, pick in CASES:
             if only and not any(slug.startswith(o) for o in only):
                 continue
             t0 = time.time()
             if kind == "ask":
                 ask(page, text)
+                if pick is not None and page.get_by_text("Which do you mean?").count():
+                    page.screenshot(path=str(out / f"{slug}-question.png"))
+                    choose_meaning(page, pick)
             else:
                 if not edit_box(page):            # the edit box only exists under an answer that has SQL
                     ask(page, BASE_QUESTION)
@@ -156,7 +175,10 @@ def main() -> None:
             results.append(row)
             print(f"{slug:28} {row['seconds']:4d}s  {row['page_text'][:110]}", flush=True)
         browser.close()
-    (out / "results.json").write_text(json.dumps(results, indent=2))
+    path = out / "results.json"                  # merge by case, so a partial re-run keeps the rest
+    merged = {r["case"]: r for r in (json.loads(path.read_text()) if path.exists() else [])}
+    merged.update({r["case"]: r for r in results})
+    path.write_text(json.dumps([merged[k] for k in sorted(merged)], indent=2))
 
 
 if __name__ == "__main__":
