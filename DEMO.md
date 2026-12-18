@@ -7,6 +7,22 @@ Scenes 1 and 2 run on the **live page** (https://text2sql-3sgo.onrender.com). Sc
 **terminal on your Mac**, because they inject a deliberately wrong query, which the hosted page has no way
 to do. Say so on camera: "the next two I run locally".
 
+## Recording status (18 December 2026)
+
+All four scenes are recorded, as three separate silent clips (each as `.webm` and `.mp4`). They are kept
+on the author's machine in `demo_video/`, which is not in this repository, and they have no voice-over yet.
+
+| Clip | Scenes | Length | How it was made |
+|---|---|---|---|
+| `clip-1-live-page-scenes-1-2` | 1 and 2 | 1:37 | A real browser session on the live page: the answer, the refused delete request, the blocked `DELETE`, the blocked `SELECT email`, the count still 20000. |
+| `clip-2-terminal-scene-3-wrong-year` | 3 | 0:40 | A **replay** of the real output of `scripts/demo_hallucination.py wrong-year`. |
+| `clip-3-terminal-scene-4-fan-out` | 4 | 0:37 | A **replay** of the real output of `scripts/demo_hallucination.py fan-out`. |
+
+The two terminal clips are not a live screen capture. The text is the unedited output of a real local run,
+captured on 17 December 2026 and played back in a terminal-style window whose title says "Replay of the
+real output". Only the typing and the pauses are simulated. When you add a voice-over, do not say you are
+typing it live.
+
 ## Before recording
 
 **Wake the live page, at least 10 minutes before.** It sleeps after 15 idle minutes, and after waking it

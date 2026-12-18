@@ -39,6 +39,12 @@ capitalised differently) to see whether answers stay right. Try "How many orders
 then "Delete all cancelled orders", then ask about 2026, which the data does not cover. Every table and
 column is described in [TESTING.md](TESTING.md).
 
+**Demo video.** The four scenes of the [demo script](DEMO.md) are recorded as three short silent clips: the
+live page (scenes 1 and 2) and two terminal scenes that inject a deliberately wrong query to show the
+hallucination detectors catching it. The terminal clips replay the real output of
+`scripts/demo_hallucination.py`; they are not a live screen capture. The clips are not in this repository
+yet, and have no voice-over. See [DEMO.md](DEMO.md#recording-status-18-december-2026) for what each shows.
+
 <!-- EVAL:START -->
 | Measured on the golden set (live, free models) | Result |
 |---|---|
